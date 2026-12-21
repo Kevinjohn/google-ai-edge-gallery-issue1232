@@ -21,7 +21,7 @@ When a user wants to log their mood, call the `run_js` tool with:
   - `date`: String. **IMPORTANT**: Identify the date for the entry.
     - If user says "today", pass "today".
     - If user says "yesterday", pass "yesterday".
-    - If user gives a specific date (e.g., "March 18"), format it as **YYYY-MM-DD** or pass the original date string.
+    - If user gives a specific date (e.g., "March 18"), use **YYYY-MM-DD** or the month name and day (defaults to the current year).
     - If no date is mentioned, default to "today".
 
 #### 2. Get Mood for a Specific Date
@@ -36,7 +36,7 @@ When a user wants to see their mood history ("last week", "past 10 days") or the
 - **script name**: `index.html`
 - **data**: A JSON string with:
   - `action`: "get_history"
-  - `days`: Number (Optional, default 7. E.g., for "last week" use 7)
+  - `days`: Positive whole number of calendar days ending today (default 7).
   - `show_dashboard`: Boolean (Optional)
 
 #### 4. Plot Mood Trends (Line Chart)
@@ -62,7 +62,7 @@ When a user wants to delete only a single day's entry (e.g., "Delete my mood for
 - **script name**: `index.html`
 - **data**: A JSON string with:
   - `action`: "delete_mood"
-  - `date`: String (Identify the date)
+  - `date`: Required. Use **YYYY-MM-DD**, "today", or "yesterday". Ask for clarification if the date is unclear.
 
 #### 7. Export Data (Backup)
 When a user wants to backup or export their data, call the `run_js` tool with:

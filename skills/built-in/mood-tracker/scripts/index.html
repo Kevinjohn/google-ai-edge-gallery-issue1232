@@ -29,34 +29,33 @@ limitations under the License.
       return `${year}-${month}-${day}`;
     };
 
-    function resolveDate(dateStr) {
-      const now = new Date();
-
-      if (!dateStr || dateStr.toLowerCase() === 'today') {
-        return toLocalISO(now);
+    function resolveDate(dateStr, today) {
+      const value = typeof dateStr === 'string' ? dateStr.trim().toLowerCase() : '';
+      if (value === 'today') return toLocalISO(today);
+      if (value === 'yesterday') {
+        const yesterday = new Date(today);
+        yesterday.setDate(yesterday.getDate() - 1);
+        return toLocalISO(yesterday);
       }
 
-      const lower = dateStr.toLowerCase();
-      if (lower === 'yesterday') {
-        const d = new Date();
-        d.setDate(d.getDate() - 1);
-        return toLocalISO(d);
+      // Parse calendar dates explicitly. Date.parse can assign 2001 to a missing year
+      // or silently roll an impossible date into the following month.
+      const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+      const named = /^([a-z]+)\s+(\d{1,2})(?:,?\s+(\d{4}))?$/.exec(value);
+      if (iso || named) {
+        const months = ['january', 'february', 'march', 'april', 'may', 'june',
+          'july', 'august', 'september', 'october', 'november', 'december'];
+        const year = iso ? Number(iso[1]) : Number(named[3] || today.getFullYear());
+        const month = iso ? Number(iso[2]) - 1 : months.findIndex(
+          m => m === named[1] || m.slice(0, 3) === named[1]
+        );
+        const day = Number(iso ? iso[3] : named[2]);
+        const date = new Date(year, month, day);
+        if (date.getFullYear() === year && date.getMonth() === month && date.getDate() === day) {
+          return toLocalISO(date);
+        }
       }
-
-      // Handle YYYY-MM-DD directly
-      if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-        return dateStr;
-      }
-
-      // Try general date parsing (handles "March 17", "March 18 2026", etc.)
-      const parsed = new Date(dateStr);
-      if (!isNaN(parsed.getTime())) {
-        // Javascript defaults to the current year if not specified
-        return toLocalISO(parsed);
-      }
-
-      // Fallback
-      return toLocalISO(now);
+      throw new Error('Provide a valid date as YYYY-MM-DD, today, or yesterday.');
     }
 
     function getData() {
@@ -72,7 +71,11 @@ limitations under the License.
       try {
         const input = JSON.parse(dataStr);
         const action = input.action;
-        const date = resolveDate(input.date);
+        const today = new Date();
+        if (action === 'delete_mood' && input.date === undefined) {
+          throw new Error('Specify the date to delete.');
+        }
+        const date = resolveDate(input.date === undefined ? 'today' : input.date, today);
         const allData = getData();
         let resultMessage = "";
         let showDashboard = input.show_dashboard || action === 'get_history';
@@ -98,16 +101,27 @@ limitations under the License.
             resultMessage = `No mood entry found for ${date}.`;
           }
         } else if (action === 'get_history') {
-          const daysCount = parseInt(input.days) || 7;
+          const { days = 7 } = input;
+          const daysCount = typeof days === 'string' && /^\d+$/.test(days) ? Number(days) : days;
+          if (!Number.isInteger(daysCount) || daysCount < 1) {
+            throw new Error('Days must be a positive whole number.');
+          }
+          // Match the dashboard's inclusive range of local calendar days.
+          const start = new Date(today);
+          start.setDate(start.getDate() - daysCount + 1);
+          if (isNaN(start.getTime())) throw new Error('History range is too large.');
+          const firstDay = toLocalISO(start);
+          const lastDay = toLocalISO(today);
           const history = [];
-          // Sort chronologically (oldest first) for better trend analysis
-          const sortedDates = Object.keys(allData).sort().slice(-daysCount);
+          const sortedDates = Object.keys(allData)
+            .filter(d => d >= firstDay && d <= lastDay)
+            .sort();
 
           sortedDates.forEach(d => {
             history.push({ date: d, ...allData[d] });
           });
 
-          resultMessage = `Here is your mood history (oldest first, retrieved on ${toLocalISO(new Date())}): \n` +
+          resultMessage = `Here is your mood history (oldest first, retrieved on ${lastDay}): \n` +
                           history.map(h => `- ${h.date}: ${h.score}/10 ${h.comment ? '(' + h.comment + ')' : ''}`).join('\n');
         } else if (action === 'delete_mood') {
           if (allData[date]) {
