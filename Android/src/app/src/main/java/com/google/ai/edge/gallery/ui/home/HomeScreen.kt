@@ -130,6 +130,7 @@ import com.google.ai.edge.gallery.ui.common.buildTrackableUrlAnnotatedString
 import com.google.ai.edge.gallery.ui.common.rememberDelayedAnimationProgress
 import com.google.ai.edge.gallery.ui.common.tos.AppTosDialog
 import com.google.ai.edge.gallery.ui.common.tos.TosViewModel
+import com.google.ai.edge.gallery.ui.modelmanager.AllowlistError
 import com.google.ai.edge.gallery.ui.modelmanager.ModelManagerViewModel
 import com.google.ai.edge.gallery.ui.theme.customColors
 import kotlinx.coroutines.delay
@@ -253,11 +254,7 @@ fun HomeScreen(
       }
     }
     // Main UI when allowlist is done loading.
-    if (
-      !loadingModelAllowlistDelayed &&
-        !uiState.loadingModelAllowlist &&
-        uiState.loadingModelAllowlistError.isEmpty()
-    ) {
+    if (!loadingModelAllowlistDelayed && uiState.isModelListReady) {
       val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
 
       val requestPermissionLauncher =
@@ -444,6 +441,16 @@ fun HomeScreen(
                   }
                 }
 
+                // A failed first load can leave no previous tasks to return to after dismissal.
+                if (tasks.isEmpty()) {
+                  TextButton(
+                    onClick = modelManagerViewModel::loadModelAllowlist,
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                  ) {
+                    Text(stringResource(R.string.retry))
+                  }
+                }
+
                 // Tab header for categories.
                 //
                 // synchronizes the `pagerState` and the `selectedCategoryIndex` to ensure that
@@ -517,7 +524,7 @@ fun HomeScreen(
     )
   }
 
-  if (uiState.loadingModelAllowlistError.isNotEmpty()) {
+  if (!showTosDialog && uiState.allowlistError != null) {
     AlertDialog(
       icon = {
         Icon(
@@ -526,9 +533,14 @@ fun HomeScreen(
           tint = MaterialTheme.colorScheme.error,
         )
       },
-      title = { Text(uiState.loadingModelAllowlistError) },
-      text = { Text(stringResource(R.string.error_internet_connection)) },
-      onDismissRequest = { modelManagerViewModel.loadModelAllowlist() },
+      title = { Text(stringResource(R.string.model_list_load_failed)) },
+      text = {
+        val message =
+          if (uiState.allowlistError == AllowlistError.UNAVAILABLE) R.string.error_internet_connection
+          else R.string.model_list_local_error
+        Text(stringResource(message))
+      },
+      onDismissRequest = modelManagerViewModel::clearLoadModelAllowlistError,
       confirmButton = {
         TextButton(onClick = { modelManagerViewModel.loadModelAllowlist() }) {
           Text(stringResource(R.string.retry))

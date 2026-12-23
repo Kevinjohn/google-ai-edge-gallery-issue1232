@@ -1184,6 +1184,8 @@
   <!-- Error message prefix when model import fails. -->
   <string name="failed_to_import" translatable="true" description="Error message shown when a model import process fails. [CHAR_LIMIT=30]">Failed to import</string>
   <!-- Error message when model import fails due to connection issue. -->
+  <string name="model_list_load_failed" translatable="true" description="Title when the model list cannot be loaded.">Failed to load model list</string>
+  <string name="model_list_local_error" translatable="true" description="Message when local model setup fails.">Something went wrong while preparing your models. Please try again.</string>
   <string name="error_internet_connection" translatable="true" description="Error message advising the user to check their internet connection. [CHAR_LIMIT=99]">Please check your internet connection and try again later.</string>
   <!-- Button label to retry model import. -->
   <string name="retry" translatable="true" description="Label for a button to retry a failed operation (e.g., reloading data). [CHAR_LIMIT=9]">Retry</string>

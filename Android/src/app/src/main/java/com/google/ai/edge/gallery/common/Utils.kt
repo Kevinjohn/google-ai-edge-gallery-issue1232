@@ -62,6 +62,7 @@ import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -183,6 +184,8 @@ inline fun <reified T> getJsonResponse(
     } finally {
       connection.disconnect()
     }
+  } catch (e: CancellationException) {
+    throw e
   } catch (e: Exception) {
     Log.e("AGUtils", "Error when getting or parsing json response", e)
   }

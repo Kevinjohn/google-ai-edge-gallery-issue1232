@@ -17,18 +17,31 @@
 package com.google.ai.edge.gallery.ui.modelmanager
 
 import com.google.ai.edge.gallery.common.JsonObjAndTextContent
+import com.google.ai.edge.gallery.common.getJsonResponse
 import com.google.ai.edge.gallery.data.ModelAllowlist
+import com.google.ai.edge.gallery.data.ModelDownloadStatus
+import com.google.ai.edge.gallery.data.ModelDownloadStatusType
+import com.google.gson.Gson
+import com.sun.net.httpserver.HttpServer
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.URL
+import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.ExperimentalTime
 import kotlin.time.TestTimeSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
@@ -40,6 +53,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class ModelAllowlistLoaderTest {
@@ -54,7 +68,7 @@ class ModelAllowlistLoaderTest {
         isConnected = false,
         fetch = { error("Offline startup must not wait for a request") },
         readCache = { cached },
-        saveCache = { error("Offline startup must preserve the cache") },
+        onRemote = { error("Offline startup must preserve the cache") },
       )
     assertSame(cached, result)
   }
@@ -68,7 +82,7 @@ class ModelAllowlistLoaderTest {
         isConnected = connected,
         fetch = { response },
         readCache = { null },
-        saveCache = { saved = it },
+        onRemote = { saved = it },
       )
 
     assertNull(load())
@@ -86,7 +100,7 @@ class ModelAllowlistLoaderTest {
         isConnected = true,
         fetch = { response },
         readCache = { error("A successful refresh does not need the cached list") },
-        saveCache = { saved = it },
+        onRemote = { saved = it },
       )
     assertSame(remote, result)
     assertEquals(response.textContent, saved)
@@ -106,9 +120,45 @@ class ModelAllowlistLoaderTest {
           check(attempted)
           cached
         },
-        saveCache = { error("A failed response must not replace the cache") },
+        onRemote = { error("A failed response must not replace the cache") },
       )
     assertSame(cached, result)
+  }
+
+  @Test
+  fun nullModelsFromJsonCannotDisplaceAGoodCache() = runBlocking {
+    for (json in listOf("""{"models":null}""", """{"models":[null]}""")) {
+      val invalid = Gson().fromJson(json, ModelAllowlist::class.java)
+      val result =
+        loadRemoteOrCachedAllowlist(
+          isConnected = true,
+          fetch = { JsonObjAndTextContent(invalid, json) },
+          readCache = { cached },
+          onRemote = { error("Invalid model list must not be saved") },
+        )
+      assertSame(cached, result)
+    }
+  }
+
+  @Test
+  fun cancelledReplacementPreservesPreviousFileAndRemovesStagingFile() = runBlocking {
+    val directory = Files.createTempDirectory("allowlist").toFile()
+    try {
+      val file = directory.resolve("model_allowlist.json")
+      file.writeText("previous")
+      val job = launch {
+        cancel()
+        replaceAllowlist(file, "cancelled")
+      }
+      job.join()
+      assertTrue(job.isCancelled)
+      assertEquals("previous", file.readText())
+      assertEquals(listOf(file), directory.listFiles()!!.toList())
+      replaceAllowlist(file, "next")
+      assertEquals("next", file.readText())
+    } finally {
+      directory.deleteRecursively()
+    }
   }
 
   @Test
@@ -123,7 +173,7 @@ class ModelAllowlistLoaderTest {
           response
         },
         readCache = { error("A cancelled request must stop before reading the cache") },
-        saveCache = { saved = true },
+        onRemote = { saved = true },
       )
       returned = true
     }
@@ -134,11 +184,32 @@ class ModelAllowlistLoaderTest {
   }
 
   @Test
+  fun preparationPreservesConcurrentCompletionWithoutRestoringRemovedModels() {
+    val partial = ModelDownloadStatus(ModelDownloadStatusType.PARTIALLY_DOWNLOADED)
+    val complete = ModelDownloadStatus(ModelDownloadStatusType.SUCCEEDED)
+    val before = mapOf("finished" to partial, "unchanged" to partial)
+    val current = before + mapOf("finished" to complete, "removed" to complete)
+    val prepared = mapOf("finished" to partial, "unchanged" to complete)
+    assertEquals(
+      mapOf("finished" to complete, "unchanged" to complete),
+      prepared.withUpdatesSince(before, current, prepared.keys),
+    )
+  }
+
+  @Test
+  fun firstExtraDataCompletionOnlyAppliesToUnchangedFiles() {
+    val complete = ModelDownloadStatus(ModelDownloadStatusType.SUCCEEDED)
+    val current = mapOf("same" to complete, "replaced" to complete)
+    val empty = emptyMap<String, ModelDownloadStatus>()
+    assertEquals(mapOf("same" to complete), empty.withUpdatesSince(empty, current, setOf("same")))
+  }
+
+  @Test
   fun loadErrorStopsSpinnerAndLeavesReadyStateAlone() {
     val loading = ModelManagerUiState(emptyList(), emptyMap(), emptyMap())
     val failed = loading.withAllowlistLoadError()
     assertFalse(failed.loadingModelAllowlist)
-    assertTrue(failed.loadingModelAllowlistError.isNotEmpty())
+    assertEquals(AllowlistError.LOCAL, failed.allowlistError)
 
     val ready = loading.copy(loadingModelAllowlist = false)
     assertSame(ready, ready.withAllowlistLoadError())
@@ -151,9 +222,9 @@ class ModelAllowlistLoaderTest {
       val result =
         loadRemoteOrCachedAllowlist(
           isConnected = true,
-          fetch = { fetchWithDeadline(1.seconds, executor = workers, fetch = blocked::fetch) },
+          fetch = { requests.fetchWithDeadline(1.seconds, fetch = blocked::fetch) },
           readCache = { cached },
-          saveCache = { error("A timed-out request must not save") },
+          onRemote = { error("A timed-out request must not save") },
         )
       assertTrue(blocked.started.isCompleted)
       assertFalse(blocked.finished.isCompleted)
@@ -174,14 +245,14 @@ class ModelAllowlistLoaderTest {
     val blocked = BlockedRequest(failAfterRelease)
     val saved = mutableListOf<String>()
     suspend fun load(fetch: suspend () -> JsonObjAndTextContent<ModelAllowlist>?) =
-      loadRemoteOrCachedAllowlist(true, fetch, readCache = { null }, saveCache = { saved.add(it) })
+      loadRemoteOrCachedAllowlist(true, fetch, readCache = { null }, onRemote = { saved.add(it) })
 
     try {
       assertNull(
-        load { fetchWithDeadline(1.seconds, executor = workers, fetch = blocked::fetch) }
+        load { requests.fetchWithDeadline(1.seconds, fetch = blocked::fetch) }
       )
       assertTrue(blocked.started.isCompleted)
-      assertSame(remote, load { fetchWithDeadline { response } })
+      assertSame(remote, load { requests.fetchWithDeadline { response } })
       assertFalse(blocked.finished.isCompleted)
     } finally {
       blocked.release()
@@ -195,12 +266,12 @@ class ModelAllowlistLoaderTest {
   fun responseAtDeadlineCannotBeatADelayedTimer() = runBlocking {
     val clock = TestTimeSource()
     assertNull(
-      fetchWithDeadline(timeSource = clock) {
+      requests.fetchWithDeadline(timeSource = clock) {
         clock += 5.seconds
         response
       }
     )
-    assertSame(response, fetchWithDeadline(timeSource = clock) { response })
+    assertSame(response, requests.fetchWithDeadline(timeSource = clock) { response })
   }
 
   @Test
@@ -209,9 +280,9 @@ class ModelAllowlistLoaderTest {
     val job = launch {
       loadRemoteOrCachedAllowlist(
         isConnected = true,
-        fetch = { fetchWithDeadline(executor = workers, fetch = blocked::fetch) },
+        fetch = { requests.fetchWithDeadline(fetch = blocked::fetch) },
         readCache = { error("A cancelled request must not read the cache") },
-        saveCache = { error("A cancelled request must not save") },
+        onRemote = { error("A cancelled request must not save") },
       )
       error("A cancelled load must not publish")
     }
@@ -227,39 +298,132 @@ class ModelAllowlistLoaderTest {
   }
 
   @Test
-  fun repeatedStallsDoNotQueueMoreRequestsAndCapacityRecovers() = runBlocking {
+  fun retryWaitsForCapacityAndUsesItWhenAWorkerExits() = runBlocking {
     val stalls = List(2) { BlockedRequest() }
     try {
       for (blocked in stalls) {
-        val job = launch { fetchWithDeadline(executor = workers, fetch = blocked::fetch) }
-        withTimeout(2.seconds) {
+        val job = launch { requests.fetchWithDeadline(fetch = blocked::fetch) }
+        withTimeout(3.seconds) {
           blocked.started.await()
           job.cancelAndJoin()
         }
       }
-      withTimeout(2.seconds) {
-        repeat(20) { assertNull(fetchWithDeadline { error("No free request slot") }) }
+      val attempted = AtomicBoolean()
+      val cancelledRetry = launch(start = CoroutineStart.UNDISPATCHED) {
+        requests.fetchWithDeadline { response.also { attempted.set(true) } }
       }
+      assertFalse(cancelledRetry.isCompleted)
+      cancelledRetry.cancelAndJoin()
+
+      assertNull(requests.fetchWithDeadline(100.milliseconds) { error("No free request slot") })
+      val retry = async(start = CoroutineStart.UNDISPATCHED) {
+        requests.fetchWithDeadline { response }
+      }
+      assertFalse(retry.isCompleted)
+      stalls.first().release()
+      assertSame(response, withTimeout(3.seconds) { retry.await() })
+      assertFalse(stalls.last().finished.isCompleted)
+      assertFalse(attempted.get())
     } finally {
       stalls.forEach { it.release() }
     }
-    joinWorkers()
-    assertSame(response, fetchWithDeadline { response })
   }
 
   @Test
   fun unavailableExecutorDoesNotLeakRequestSlots() = runBlocking {
-    val unavailable = Executor { throw RejectedExecutionException() }
-    repeat(3) { assertNull(fetchWithDeadline(executor = unavailable) { response }) }
-    assertSame(response, fetchWithDeadline { response })
+    var submissions = 0
+    val unavailable = Executor { command ->
+      when (submissions++) {
+        0 -> throw RejectedExecutionException()
+        1 -> throw IllegalStateException("Executor failure")
+        else -> command.run()
+      }
+    }
+    val requests = AllowlistRequests(unavailable, disconnects)
+    assertNull(requests.fetchWithDeadline { response })
+    try {
+      requests.fetchWithDeadline { response }
+      fail("Unexpected submission failure must reach the caller")
+    } catch (e: IllegalStateException) {
+      assertEquals("Executor failure", e.message)
+    }
+    assertSame(response, requests.fetchWithDeadline { response })
+  }
+
+  @Test
+  fun cancelledRequestBeforeWorkerStartsDoesNotOpenAConnection() = runBlocking {
+    var attempted = false
+    val submitted = CompletableDeferred<Runnable>()
+    val requests = AllowlistRequests(Executor { submitted.complete(it) }, disconnects)
+    val job = launch(start = CoroutineStart.UNDISPATCHED) {
+      requests.fetchWithDeadline { response.also { attempted = true } }
+    }
+    val worker = withTimeout(3.seconds) { submitted.await() }
+    job.cancelAndJoin()
+    worker.run()
+    assertFalse(attempted)
+  }
+
+  @Test
+  fun jsonRequestPropagatesCancellationBeforeConnecting() {
+    val cancelled = CancellationException("Cancelled before opening the connection")
+    try {
+      getJsonResponse<ModelAllowlist>("http://127.0.0.1:0/allowlist") { throw cancelled }
+      fail("Cancellation must reach the caller")
+    } catch (e: CancellationException) {
+      assertSame(cancelled, e)
+    }
+  }
+
+  @Test
+  fun loopbackRetryReadsAndParsesResponseWhileCancelledRequestStillWaits() = runBlocking {
+    val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
+    val serverWorkers = Executors.newFixedThreadPool(2)
+    val stalledRequest = CompletableDeferred<Unit>()
+    val releaseResponse = CountDownLatch(1)
+    server.executor = serverWorkers
+    server.createContext("/allowlist") { exchange ->
+      try {
+        if (exchange.requestURI.query == "stall") {
+          stalledRequest.complete(Unit)
+          check(releaseResponse.await(5, TimeUnit.SECONDS))
+        }
+        val body = response.textContent.toByteArray(Charsets.UTF_8)
+        exchange.sendResponseHeaders(200, body.size.toLong())
+        exchange.responseBody.use { it.write(body) }
+      } finally {
+        exchange.close()
+      }
+    }
+    server.start()
+    val url = "http://127.0.0.1:${server.address.port}/allowlist"
+    try {
+      val stalled = launch { requests.fetchModelAllowlist("$url?stall") }
+      withTimeout(3.seconds) {
+        stalledRequest.await()
+        stalled.cancelAndJoin()
+        val result = requests.fetchModelAllowlist(url)
+        assertEquals(remote.flags, result?.jsonObj?.flags)
+        assertEquals(response.textContent, result?.textContent)
+      }
+    } finally {
+      releaseResponse.countDown()
+      server.stop(0)
+      serverWorkers.shutdown()
+      assertTrue(serverWorkers.awaitTermination(3, TimeUnit.SECONDS))
+    }
   }
 
   private val workers = Executors.newFixedThreadPool(2)
+  private val disconnects = Executors.newFixedThreadPool(2)
+  private val requests = AllowlistRequests(workers, disconnects)
 
   @After
   fun joinWorkers() {
     workers.shutdown()
+    disconnects.shutdown()
     assertTrue(workers.awaitTermination(3, TimeUnit.SECONDS))
+    assertTrue(disconnects.awaitTermination(3, TimeUnit.SECONDS))
   }
 
   private inner class BlockedRequest(private val failAfterRelease: Boolean = false) :

@@ -627,11 +627,12 @@ fun GalleryNavHost(
     onDispose { componentActivity?.removeOnNewIntentListener(listener) }
   }
 
-  LaunchedEffect(intentVersion, activity, modelManagerUiState.tasks) {
+  // A cache miss can prepare local tasks before the user chooses Retry or Cancel.
+  val readyForLinks = modelManagerUiState.isModelListReady && modelManagerUiState.tasks.isNotEmpty()
+  LaunchedEffect(intentVersion, activity, readyForLinks) {
     val intent = activity?.intent
     val data = intent?.data
-    // Wait until the model manager has been initialized and the tasks are available.
-    if (data != null && modelManagerUiState.tasks.isNotEmpty()) {
+    if (data != null && readyForLinks) {
       intent.data = null
       Log.d(TAG, "navigation link clicked: scheme=${data.scheme}, host=${data.host}")
       val allModels = modelManagerViewModel.getAllModels()

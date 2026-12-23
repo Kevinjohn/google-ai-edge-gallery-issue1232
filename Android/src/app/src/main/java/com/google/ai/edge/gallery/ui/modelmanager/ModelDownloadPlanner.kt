@@ -556,7 +556,13 @@ internal class ModelDownloadPlanner(
     // Downloads the user didn't start aren't resumed without a connection, nor over mobile data,
     // which can cost money: they stay paused until the user resumes them, which asks first on
     // mobile data.
-    val canAutoResume = networkStateProvider.isConnected() && !networkStateProvider.isOnMobileData()
+    val canAutoResume =
+      try {
+        networkStateProvider.isConnected() && !networkStateProvider.isOnMobileData()
+      } catch (e: SecurityException) {
+        Log.w(TAG, "Cannot check network costs, leaving partial downloads paused", e)
+        return emptyList()
+      }
     val result = mutableListOf<AutoResumablePartialModel>()
 
     for ((task, model) in tasksAndModels(state.tasks, supplementaryModels)) {
