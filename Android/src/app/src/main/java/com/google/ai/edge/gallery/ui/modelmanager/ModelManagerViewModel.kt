@@ -122,6 +122,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -141,6 +142,7 @@ import net.openid.appauth.ResponseTypeValues
 
 private const val TAG = "AGModelManagerViewModel"
 private const val TEXT_INPUT_HISTORY_MAX_SIZE = 50
+private const val ALLOWLIST_TIMEOUT_MS = 5_000
 private const val MODEL_ALLOWLIST_FILENAME = "model_allowlist.json"
 private const val ALLOWLIST_BASE_URL =
   "https://raw.githubusercontent.com/google-ai-edge/gallery/refs/heads/main/model_allowlists"
@@ -515,7 +517,7 @@ constructor(
   /** Fetches the model allowlist from a URL. Overridden in tests. */
   @VisibleForTesting
   internal var allowlistFetcher: (String) -> JsonObjAndTextContent<ModelAllowlist>? = { url ->
-    getJsonResponse<ModelAllowlist>(url = url)
+    getJsonResponse<ModelAllowlist>(url = url, timeoutMs = ALLOWLIST_TIMEOUT_MS)
   }
 
   /** Dispatcher that [loadModelAllowlist] runs on. Overridden in tests to load synchronously. */
@@ -2506,8 +2508,8 @@ constructor(
                 TAG,
                 "Loading test model allowlist from ${localTestAllowlistFile.absolutePath}.",
               )
-              var modelAllowlist = readModelAllowlistFromDisk(file = localTestAllowlistFile)
-              val loadedFromTestAllowlist = modelAllowlist != null
+              val testAllowlist = readModelAllowlistFromDisk(file = localTestAllowlistFile)
+              val loadedFromTestAllowlist = testAllowlist != null
               if (loadedFromTestAllowlist) {
                 Log.w(
                   TAG,
@@ -2515,26 +2517,20 @@ constructor(
                 )
               }
 
-              if (modelAllowlist == null) {
-                // Load from github.
-                var version = BuildConfig.VERSION_NAME.replace(".", "_")
-                val url = getAllowlistUrl(version)
-                Log.d(TAG, "Loading model allowlist from internet. Url: $url")
-                val data = allowlistFetcher(url)
-                modelAllowlist = data?.jsonObj
-
-                if (modelAllowlist == null) {
-                  Log.w(
-                    TAG,
-                    "Failed to load model allowlist from internet. Trying to load it from disk",
+              val modelAllowlist =
+                testAllowlist
+                  ?: loadRemoteOrCachedAllowlist(
+                    isConnected = networkStateProvider.isConnected(),
+                    fetch = {
+                      val url = getAllowlistUrl(BuildConfig.VERSION_NAME.replace(".", "_"))
+                      Log.d(TAG, "Loading model allowlist from internet. Url: $url")
+                      allowlistFetcher(url)
+                    },
+                    readCache = { readModelAllowlistFromDisk() },
+                    saveCache = ::saveModelAllowlistToDisk,
                   )
-                  modelAllowlist = readModelAllowlistFromDisk()
-                } else {
-                  Log.d(TAG, "Done: loading model allowlist from internet")
-                  saveModelAllowlistToDisk(modelAllowlistContent = data?.textContent ?: "{}")
-                }
-              }
 
+              coroutineContext.ensureActive()
               if (modelAllowlist == null) {
                 val activeDownloadModelNames = getActiveDownloadModelNamesForMigration()
                 storageMigrator.migrateModelDirectories(
@@ -2543,9 +2539,7 @@ constructor(
                     activeDownloadModelNames = activeDownloadModelNames,
                   )
                 )
-                _uiState.update {
-                  it.copy(loadingModelAllowlistError = "Failed to load model list")
-                }
+                _uiState.update { it.withAllowlistLoadError() }
                 return@launch
               }
 
@@ -2716,6 +2710,7 @@ constructor(
               throw e
             } catch (e: Exception) {
               Log.e(TAG, "Failed to load model allowlist", e)
+              _uiState.update { it.withAllowlistLoadError() }
             }
           }
         }
@@ -3034,6 +3029,28 @@ constructor(
     storageManager.getModelDownloadStatus(model)
 
   fun isModelDownloaded(model: Model): Boolean = storageManager.isModelDownloaded(model)
+}
+
+/** Post-load download failures must not replace an already usable task list. */
+internal fun ModelManagerUiState.withAllowlistLoadError(): ModelManagerUiState {
+  if (!loadingModelAllowlist) return this
+  return copy(loadingModelAllowlist = false, loadingModelAllowlistError = "Failed to load model list")
+}
+
+/** Skip the request offline, but keep the version-specific remote list authoritative online. */
+internal suspend fun loadRemoteOrCachedAllowlist(
+  isConnected: Boolean,
+  fetch: () -> JsonObjAndTextContent<ModelAllowlist>?,
+  readCache: () -> ModelAllowlist?,
+  saveCache: (String) -> Unit,
+): ModelAllowlist? {
+  if (!isConnected) return readCache()
+  val response = fetch()
+  // The blocking request can finish after the view model has been cleared.
+  currentCoroutineContext().ensureActive()
+  if (response == null) return readCache()
+  saveCache(response.textContent)
+  return response.jsonObj
 }
 
 private fun getAllowlistUrl(version: String): String {

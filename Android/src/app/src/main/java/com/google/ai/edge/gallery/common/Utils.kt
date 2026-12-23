@@ -158,25 +158,28 @@ fun processLlmResponse(response: String): String {
   return response.replace("\\n", "\n")
 }
 
-inline fun <reified T> getJsonResponse(url: String): JsonObjAndTextContent<T>? {
+inline fun <reified T> getJsonResponse(
+  url: String,
+  timeoutMs: Int? = null,
+): JsonObjAndTextContent<T>? {
   try {
     val connection = URL(url).openConnection() as HttpURLConnection
-    connection.requestMethod = "GET"
-    connection.connect()
-
-    val responseCode = connection.responseCode
-    if (responseCode == HttpURLConnection.HTTP_OK) {
-      val inputStream = connection.inputStream
-      val response = inputStream.bufferedReader().use { it.readText() }
-
-      val jsonObj = parseJson<T>(response)
-      return if (jsonObj != null) {
-        JsonObjAndTextContent(jsonObj = jsonObj, textContent = response)
-      } else {
-        null
+    try {
+      if (timeoutMs != null) {
+        connection.connectTimeout = timeoutMs
+        connection.readTimeout = timeoutMs
       }
-    } else {
-      Log.e("AGUtils", "HTTP error: $responseCode")
+      connection.requestMethod = "GET"
+      val responseCode = connection.responseCode
+      if (responseCode != HttpURLConnection.HTTP_OK) {
+        Log.e("AGUtils", "HTTP error: $responseCode")
+        return null
+      }
+      val response = connection.inputStream.bufferedReader().use { it.readText() }
+      val jsonObj = parseJson<T>(response) ?: return null
+      return JsonObjAndTextContent(jsonObj = jsonObj, textContent = response)
+    } finally {
+      connection.disconnect()
     }
   } catch (e: Exception) {
     Log.e("AGUtils", "Error when getting or parsing json response", e)

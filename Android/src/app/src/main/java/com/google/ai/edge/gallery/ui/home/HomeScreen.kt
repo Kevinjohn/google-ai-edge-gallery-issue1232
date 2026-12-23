@@ -253,7 +253,11 @@ fun HomeScreen(
       }
     }
     // Main UI when allowlist is done loading.
-    if (!loadingModelAllowlistDelayed && !uiState.loadingModelAllowlist) {
+    if (
+      !loadingModelAllowlistDelayed &&
+        !uiState.loadingModelAllowlist &&
+        uiState.loadingModelAllowlistError.isEmpty()
+    ) {
       val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
 
       val requestPermissionLauncher =
