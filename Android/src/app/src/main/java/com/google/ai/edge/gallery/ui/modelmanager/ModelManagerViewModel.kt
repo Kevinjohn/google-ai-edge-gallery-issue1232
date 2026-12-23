@@ -31,7 +31,6 @@ import com.google.ai.edge.gallery.R
 import com.google.ai.edge.gallery.common.JsonObjAndTextContent
 import com.google.ai.edge.gallery.common.ProjectConfig
 import com.google.ai.edge.gallery.common.SystemPromptHelper
-import com.google.ai.edge.gallery.common.getJsonResponse
 import com.google.ai.edge.gallery.common.getModelStorageDir
 import com.google.ai.edge.gallery.common.resolveEffectiveSoc
 import com.google.ai.edge.gallery.customtasks.common.CustomTask
@@ -142,7 +141,6 @@ import net.openid.appauth.ResponseTypeValues
 
 private const val TAG = "AGModelManagerViewModel"
 private const val TEXT_INPUT_HISTORY_MAX_SIZE = 50
-private const val ALLOWLIST_TIMEOUT_MS = 5_000
 private const val MODEL_ALLOWLIST_FILENAME = "model_allowlist.json"
 private const val ALLOWLIST_BASE_URL =
   "https://raw.githubusercontent.com/google-ai-edge/gallery/refs/heads/main/model_allowlists"
@@ -516,9 +514,8 @@ constructor(
 
   /** Fetches the model allowlist from a URL. Overridden in tests. */
   @VisibleForTesting
-  internal var allowlistFetcher: (String) -> JsonObjAndTextContent<ModelAllowlist>? = { url ->
-    getJsonResponse<ModelAllowlist>(url = url, timeoutMs = ALLOWLIST_TIMEOUT_MS)
-  }
+  internal var allowlistFetcher: suspend (String) -> JsonObjAndTextContent<ModelAllowlist>? =
+    ::fetchModelAllowlist
 
   /** Dispatcher that [loadModelAllowlist] runs on. Overridden in tests to load synchronously. */
   @VisibleForTesting internal var allowlistLoadingDispatcher: CoroutineDispatcher = Dispatchers.IO
@@ -2539,6 +2536,7 @@ constructor(
                     activeDownloadModelNames = activeDownloadModelNames,
                   )
                 )
+                coroutineContext.ensureActive()
                 _uiState.update { it.withAllowlistLoadError() }
                 return@launch
               }
@@ -2684,6 +2682,7 @@ constructor(
               val savedLastMainModels = readSavedLastMainModels()
 
               // Update UI state.
+              coroutineContext.ensureActive()
               Log.d(TAG, "loadModelAllowlist: Updating UI state")
               _uiState.update {
                 createUiState(
@@ -2699,16 +2698,19 @@ constructor(
 
               // Process pending downloads.
               Log.d(TAG, "loadModelAllowlist: Processing pending downloads")
+              coroutineContext.ensureActive()
               processPendingDownloads()
 
               // Start auto-downloads for models configured with autoDownloadsOnStartup.
               Log.d(TAG, "loadModelAllowlist: Starting auto-download models")
+              coroutineContext.ensureActive()
               startAutoDownloadModels()
               refreshSupplementaryStatuses()
               Log.d(TAG, "loadModelAllowlist: Done")
             } catch (e: CancellationException) {
               throw e
             } catch (e: Exception) {
+              coroutineContext.ensureActive()
               Log.e(TAG, "Failed to load model allowlist", e)
               _uiState.update { it.withAllowlistLoadError() }
             }
@@ -3040,7 +3042,7 @@ internal fun ModelManagerUiState.withAllowlistLoadError(): ModelManagerUiState {
 /** Skip the request offline, but keep the version-specific remote list authoritative online. */
 internal suspend fun loadRemoteOrCachedAllowlist(
   isConnected: Boolean,
-  fetch: () -> JsonObjAndTextContent<ModelAllowlist>?,
+  fetch: suspend () -> JsonObjAndTextContent<ModelAllowlist>?,
   readCache: () -> ModelAllowlist?,
   saveCache: (String) -> Unit,
 ): ModelAllowlist? {

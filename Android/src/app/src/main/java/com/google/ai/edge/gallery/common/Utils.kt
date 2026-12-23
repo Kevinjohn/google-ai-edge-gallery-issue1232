@@ -161,6 +161,7 @@ fun processLlmResponse(response: String): String {
 inline fun <reified T> getJsonResponse(
   url: String,
   timeoutMs: Int? = null,
+  onConnection: (HttpURLConnection) -> Unit = {},
 ): JsonObjAndTextContent<T>? {
   try {
     val connection = URL(url).openConnection() as HttpURLConnection
@@ -170,6 +171,7 @@ inline fun <reified T> getJsonResponse(
         connection.readTimeout = timeoutMs
       }
       connection.requestMethod = "GET"
+      onConnection(connection)
       val responseCode = connection.responseCode
       if (responseCode != HttpURLConnection.HTTP_OK) {
         Log.e("AGUtils", "HTTP error: $responseCode")
