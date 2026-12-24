@@ -194,6 +194,16 @@ data class Model(
   val isSupplementary: Boolean
     get() = modelType != ModelType.TASK
 
+  /** Whether download and speech callbacks still describe this revision after a refresh. */
+  internal fun hasSameDownloadRevision(other: Model): Boolean =
+    name == other.name &&
+      modelType == other.modelType &&
+      modelId == other.modelId &&
+      backendSpec == other.backendSpec &&
+      downloadInfo == other.downloadInfo &&
+      ttsProfile == other.ttsProfile &&
+      asrProfile == other.asrProfile
+
   init {
     require(llmProfile == null || ttsProfile == null) {
       "Model '$name' cannot have both llmProfile and ttsProfile."

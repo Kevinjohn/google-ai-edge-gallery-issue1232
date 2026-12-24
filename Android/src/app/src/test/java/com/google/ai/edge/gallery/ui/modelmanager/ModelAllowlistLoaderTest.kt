@@ -23,6 +23,8 @@ import com.google.ai.edge.gallery.data.ModelDownloadStatus
 import com.google.ai.edge.gallery.data.ModelDownloadStatusType
 import com.google.gson.Gson
 import com.sun.net.httpserver.HttpServer
+import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -52,14 +54,15 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 
 class ModelAllowlistLoaderTest {
-  private val cached = ModelAllowlist(flags = mapOf("cached" to true))
-  private val remote = ModelAllowlist(flags = mapOf("remote" to true))
-  private val response = JsonObjAndTextContent(remote, """{"flags":{"remote":true}}""")
+  private val cached = ModelAllowlist(models = emptyList(), flags = mapOf("cached" to true))
+  private val remote = ModelAllowlist(models = emptyList(), flags = mapOf("remote" to true))
+  private val response = JsonObjAndTextContent(remote, """{"models":[],"flags":{"remote":true}}""")
 
   @Test
   fun offlineStartupReadsCacheWithoutOpeningAConnection() = runBlocking {
@@ -126,8 +129,8 @@ class ModelAllowlistLoaderTest {
   }
 
   @Test
-  fun nullModelsFromJsonCannotDisplaceAGoodCache() = runBlocking {
-    for (json in listOf("""{"models":null}""", """{"models":[null]}""")) {
+  fun invalidRemoteArraysCannotDisplaceAGoodCache() = runBlocking {
+    for (json in invalidLists) {
       val invalid = Gson().fromJson(json, ModelAllowlist::class.java)
       val result =
         loadRemoteOrCachedAllowlist(
@@ -137,6 +140,131 @@ class ModelAllowlistLoaderTest {
           onRemote = { error("Invalid model list must not be saved") },
         )
       assertSame(cached, result)
+    }
+  }
+
+  private val invalidLists =
+    listOf(
+      "{}",
+      """{"error":"unavailable"}""",
+      """{"flags":{"enabled":true}}""",
+      """{"models":null}""",
+      """{"models":[null]}""",
+    )
+
+  @Test
+  fun cacheDistinguishesAbsenceBadContentAndStorageErrors() {
+    val directory = Files.createTempDirectory("allowlist").toFile()
+    val file = directory.resolve("model_allowlist.json")
+    try {
+      val failures = mutableListOf<AllowlistError>()
+      fun expectFailure(reason: AllowlistError) {
+        assertNull(readCachedAllowlist(file) { failures.add(it) })
+        assertEquals(listOf(reason), failures)
+        failures.clear()
+      }
+      expectFailure(AllowlistError.UNAVAILABLE)
+      check(file.mkdir())
+      expectFailure(AllowlistError.STORAGE)
+      check(file.delete())
+      for (json in invalidLists + listOf("not json", """{"models":{}}""", """{"models":[""")) {
+        file.writeText(json)
+        expectFailure(AllowlistError.MALFORMED)
+        file.writeText(response.textContent)
+        assertEquals(remote, readCachedAllowlist(file) { fail("Unexpected failure: $it") })
+      }
+      assertNull(readCachedAllowlist(file, { throw SecurityException() }) { failures.add(it) })
+      assertEquals(listOf(AllowlistError.STORAGE), failures)
+      for (error in listOf(CancellationException(), IllegalStateException())) {
+        val thrown = assertThrows(error.javaClass) {
+          readCachedAllowlist(file, { throw error }) { fail("Unexpected failure: $it") }
+        }
+        assertSame(error, thrown)
+      }
+    } finally {
+      directory.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun versionedCatalogueWithTrailingCommaRemainsReadable() {
+    val file = File("../../../model_allowlists/1_0_25.json")
+    val catalogue = readCachedAllowlist(file) { fail("Cannot read ${file.absolutePath}: $it") }
+    assertTrue(catalogue?.models.orEmpty().any { it.name == "EmbeddingGemma-2" })
+  }
+
+  @Test
+  fun failedMoveLeavesLastGoodOfflineCopyAndNoStagingFile() = runBlocking {
+    val directory = Files.createTempDirectory("allowlist").toFile()
+    val file = directory.resolve("model_allowlist.json")
+    try {
+      val previous = """{"models":[],"flags":{"cached":true}}  """
+      file.writeText(previous)
+      val failure = IOException("Storage unavailable")
+      try {
+        replaceAllowlist(file, response.textContent) { pending, target ->
+          assertEquals(file, target)
+          assertEquals(directory, pending.parentFile)
+          assertEquals(response.textContent, pending.readText())
+          throw failure
+        }
+        fail("The failed move must reach the caller")
+      } catch (e: IOException) {
+        assertSame(failure, e)
+      }
+      assertEquals(previous, file.readText())
+      assertEquals(listOf(file), directory.listFiles()!!.toList())
+      val result =
+        loadRemoteOrCachedAllowlist(
+          isConnected = false,
+          fetch = { error("Offline startup must not fetch") },
+          readCache = { readCachedAllowlist(file) { fail("Unexpected failure: $it") } },
+          onRemote = { error("Offline startup must not save") },
+        )
+      assertEquals(cached, result)
+    } finally {
+      directory.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun invalidHttpSuccessPreservesCacheAndAllowsExplicitEmptyReplacement() = runBlocking {
+    val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
+    val directory = Files.createTempDirectory("allowlist").toFile()
+    val file = directory.resolve("model_allowlist.json")
+    val previous = """{"models":[],"flags":{"cached":true}}  """
+    val bodies = invalidLists + response.textContent
+    server.createContext("/allowlist") { exchange ->
+      exchange.use {
+        val bytes = bodies[exchange.requestURI.query.toInt()].toByteArray()
+        exchange.sendResponseHeaders(200, bytes.size.toLong())
+        exchange.responseBody.use { it.write(bytes) }
+      }
+    }
+    server.start()
+    try {
+      suspend fun load(index: Int): ModelAllowlist? {
+        var candidate: String? = null
+        val list =
+          loadRemoteOrCachedAllowlist(
+            isConnected = true,
+            fetch = { requests.fetchModelAllowlist("http://127.0.0.1:${server.address.port}/allowlist?$index") },
+            readCache = { readCachedAllowlist(file) { fail("Unexpected failure: $it") } },
+            onRemote = { candidate = it },
+          )
+        candidate?.let { replaceAllowlist(file, it) }
+        return list
+      }
+      for (index in invalidLists.indices) {
+        file.writeText(previous)
+        assertEquals(cached, load(index))
+        assertEquals(previous, file.readText())
+        assertEquals(remote, load(bodies.lastIndex))
+        assertEquals(response.textContent, file.readText())
+      }
+    } finally {
+      server.stop(0)
+      directory.deleteRecursively()
     }
   }
 

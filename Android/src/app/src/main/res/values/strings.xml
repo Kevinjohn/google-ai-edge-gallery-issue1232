@@ -1186,6 +1186,9 @@
   <!-- Error message when model import fails due to connection issue. -->
   <string name="model_list_load_failed" translatable="true" description="Title when the model list cannot be loaded.">Failed to load model list</string>
   <string name="model_list_local_error" translatable="true" description="Message when local model setup fails.">Something went wrong while preparing your models. Please try again.</string>
+  <string name="model_list_storage_error" translatable="true" description="Message when the saved model list cannot be read from device storage.">The saved model list could not be read. Check your device storage, then try again.</string>
+  <string name="model_list_malformed_error" translatable="true" description="Message when the saved model list is invalid.">The saved model list is invalid. Reconnect to the internet and try again.</string>
+  <string name="model_list_save_error" translatable="true" description="Warning when the model list loaded but could not be saved for offline use.">The model list loaded, but could not be saved for offline use.</string>
   <string name="error_internet_connection" translatable="true" description="Error message advising the user to check their internet connection. [CHAR_LIMIT=99]">Please check your internet connection and try again later.</string>
   <!-- Button label to retry model import. -->
   <string name="retry" translatable="true" description="Label for a button to retry a failed operation (e.g., reloading data). [CHAR_LIMIT=9]">Retry</string>

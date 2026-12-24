@@ -97,6 +97,7 @@ import androidx.compose.ui.graphics.Brush.Companion.linearGradient
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -170,7 +171,7 @@ fun HomeScreen(
 ) {
   val uiState by modelManagerViewModel.uiState.collectAsState()
   var showSettingsDialog by remember { mutableStateOf(false) }
-  var showTosDialog by remember { mutableStateOf(!tosViewModel.getIsTosAccepted()) }
+  val showTosDialog = !tosViewModel.getIsTosAccepted()
   val scope = rememberCoroutineScope()
   val context = LocalContext.current
   val isDevBuild = context.packageName.endsWith(".dev")
@@ -441,13 +442,27 @@ fun HomeScreen(
                   }
                 }
 
-                // A failed first load can leave no previous tasks to return to after dismissal.
-                if (tasks.isEmpty()) {
-                  TextButton(
-                    onClick = modelManagerViewModel::loadModelAllowlist,
-                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                // Keep a recovery action visible after dismissing the initial load error, even
+                // when local tasks are available. The model count does not indicate whether the
+                // catalogue itself loaded successfully.
+                uiState.dismissedAllowlistError?.let { recoveryError ->
+                  Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                   ) {
-                    Text(stringResource(R.string.retry))
+                    Text(
+                      stringResource(allowlistErrorMessage(recoveryError)),
+                      style = MaterialTheme.typography.bodyMedium,
+                      color = MaterialTheme.colorScheme.error,
+                    )
+                    if (!uiState.loadingModelAllowlist) {
+                      TextButton(
+                        onClick = modelManagerViewModel::loadModelAllowlist,
+                        modifier = Modifier.testTag("allowlist-retry"),
+                      ) {
+                        Text(stringResource(R.string.retry))
+                      }
+                    }
                   }
                 }
 
@@ -506,12 +521,7 @@ fun HomeScreen(
 
   // Show TOS dialog for users to accept.
   if (showTosDialog) {
-    AppTosDialog(
-      onTosAccepted = {
-        showTosDialog = false
-        tosViewModel.acceptTos()
-      }
-    )
+    AppTosDialog(onTosAccepted = tosViewModel::acceptTos)
   }
 
   // Settings dialog.
@@ -524,7 +534,8 @@ fun HomeScreen(
     )
   }
 
-  if (!showTosDialog && uiState.allowlistError != null) {
+  val loadError = uiState.allowlistError
+  if (!showTosDialog && loadError != null) {
     AlertDialog(
       icon = {
         Icon(
@@ -534,12 +545,7 @@ fun HomeScreen(
         )
       },
       title = { Text(stringResource(R.string.model_list_load_failed)) },
-      text = {
-        val message =
-          if (uiState.allowlistError == AllowlistError.UNAVAILABLE) R.string.error_internet_connection
-          else R.string.model_list_local_error
-        Text(stringResource(message))
-      },
+      text = { Text(stringResource(allowlistErrorMessage(loadError))) },
       onDismissRequest = modelManagerViewModel::clearLoadModelAllowlistError,
       confirmButton = {
         TextButton(onClick = { modelManagerViewModel.loadModelAllowlist() }) {
@@ -554,6 +560,16 @@ fun HomeScreen(
     )
   }
 }
+
+@StringRes
+private fun allowlistErrorMessage(error: AllowlistError): Int =
+  when (error) {
+    AllowlistError.UNAVAILABLE -> R.string.error_internet_connection
+    AllowlistError.STORAGE -> R.string.model_list_storage_error
+    AllowlistError.MALFORMED -> R.string.model_list_malformed_error
+    AllowlistError.SAVE -> R.string.model_list_save_error
+    AllowlistError.LOCAL -> R.string.model_list_local_error
+  }
 
 @Composable
 private fun AppTitle(enableAnimation: Boolean) {

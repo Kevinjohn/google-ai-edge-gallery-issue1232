@@ -16,13 +16,10 @@
 
 package com.google.ai.edge.gallery.ui.navigation
 
-import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.util.Log
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.AnimatedVisibility
@@ -59,11 +56,12 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
-import androidx.core.util.Consumer
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -95,6 +93,7 @@ import com.google.ai.edge.gallery.ui.home.HomeScreen
 import com.google.ai.edge.gallery.ui.modelmanager.GlobalModelManager
 import com.google.ai.edge.gallery.ui.modelmanager.MODEL_ALLOWLIST_TEST_FILE_PATH
 import com.google.ai.edge.gallery.ui.modelmanager.ModelManager
+import com.google.ai.edge.gallery.ui.modelmanager.ModelManagerUiState
 import com.google.ai.edge.gallery.ui.modelmanager.ModelManagerViewModel
 import com.google.ai.edge.gallery.ui.modelmanager.SectionedModelSelectionScreen
 import com.google.ai.edge.gallery.ui.modelmanager.asModelSelectionHost
@@ -125,6 +124,18 @@ private const val ENTER_ANIMATION_DELAY_MS = 100
 
 private const val EXIT_ANIMATION_DURATION_MS = 500
 private val EXIT_ANIMATION_EASING = EaseOutExpo
+
+/** Activity recreation must neither lose a warm intent nor replay a handled launch intent. */
+internal class PendingGalleryLink : ViewModel() {
+  private var initialized = false
+  var uri by mutableStateOf<Uri?>(null)
+
+  fun onLaunch(data: Uri?) {
+    if (initialized) return
+    initialized = true
+    uri = data
+  }
+}
 
 private fun enterTween(): FiniteAnimationSpec<IntOffset> {
   return tween(
@@ -617,65 +628,71 @@ fun GalleryNavHost(
     )
   }
 
-  // Handle incoming intents for deep links (both cold start and warm onNewIntent).
-  val activity = LocalActivity.current
-  var intentVersion by remember { mutableIntStateOf(0) }
-  DisposableEffect(activity) {
-    val componentActivity = activity as? ComponentActivity
-    val listener = Consumer<Intent> { intentVersion++ }
-    componentActivity?.addOnNewIntentListener(listener)
-    onDispose { componentActivity?.removeOnNewIntentListener(listener) }
-  }
+  GalleryLinkEffect(
+    navController = navController,
+    pending = viewModel(),
+    termsAccepted = tosViewModel.getIsTosAccepted(),
+    state = modelManagerUiState,
+    getModels = modelManagerViewModel::getAllModels,
+  )
+}
 
-  // A cache miss can prepare local tasks before the user chooses Retry or Cancel.
-  val readyForLinks = modelManagerUiState.isModelListReady && modelManagerUiState.tasks.isNotEmpty()
-  LaunchedEffect(intentVersion, activity, readyForLinks) {
-    val intent = activity?.intent
-    val data = intent?.data
-    if (data != null && readyForLinks) {
-      intent.data = null
-      Log.d(TAG, "navigation link clicked: scheme=${data.scheme}, host=${data.host}")
-      val allModels = modelManagerViewModel.getAllModels()
-      val target =
-        GalleryDeepLink.resolve(
-          uri = data,
-          models = allModels,
-          tasks = modelManagerUiState.tasks,
-          downloadStatuses = modelManagerUiState.modelDownloadStatus,
-          supplementaryModels = modelManagerUiState.supplementaryModels,
-        )
-      GalleryAnalyticsLogger.logGalleryAnalyticsEvent(
-        DeepLinkAnalytics.fromResolution(
-          uri = data,
-          target = target,
-          models = allModels + modelManagerUiState.supplementaryModels,
-          tasks = modelManagerUiState.tasks,
-          downloadStatuses = modelManagerUiState.modelDownloadStatus,
-        ),
-        tag = TAG,
+@Composable
+internal fun GalleryLinkEffect(
+  navController: NavHostController,
+  pending: PendingGalleryLink,
+  termsAccepted: Boolean,
+  state: ModelManagerUiState,
+  getModels: () -> List<Model>,
+) {
+  LaunchedEffect(pending.uri, termsAccepted, state.isModelListReady, state.catalogueAvailable) {
+    if (!termsAccepted || !state.isModelListReady) return@LaunchedEffect
+    // Resolve the latest intent on the main thread. A retry may have outlived its original link.
+    val data = pending.uri ?: return@LaunchedEffect
+    val allModels = getModels()
+    val target =
+      GalleryDeepLink.resolve(
+        uri = data,
+        models = allModels,
+        tasks = state.tasks,
+        downloadStatuses = state.modelDownloadStatus,
+        supplementaryModels = state.supplementaryModels,
       )
-      when (target) {
-        is GalleryDeepLinkTarget.OpenModelManager -> {
-          navController.navigate(modelManagerRoute(target.entry)) {
+    if (target == null && !state.catalogueAvailable) return@LaunchedEffect
+
+    pending.uri = null
+    Log.d(TAG, "navigation link clicked: scheme=${data.scheme}, host=${data.host}")
+    GalleryAnalyticsLogger.logGalleryAnalyticsEvent(
+      DeepLinkAnalytics.fromResolution(
+        uri = data,
+        target = target,
+        models = allModels + state.supplementaryModels,
+        tasks = state.tasks,
+        downloadStatuses = state.modelDownloadStatus,
+      ),
+      tag = TAG,
+    )
+    when (target) {
+      is GalleryDeepLinkTarget.OpenModelManager -> {
+        navController.navigate(modelManagerRoute(target.entry)) {
+          popUpTo(ROUTE_HOMESCREEN) { inclusive = false }
+        }
+      }
+      is GalleryDeepLinkTarget.OpenTask -> {
+        if (target.keepManagerOnStack) {
+          navController.navigate(
+            modelManagerRoute(ModelManagerEntry.FocusModel(modelName = target.modelName))
+          ) {
+            popUpTo(ROUTE_HOMESCREEN) { inclusive = false }
+          }
+          navController.navigate(modelRoute(target.taskId, target.modelName, target.query))
+        } else {
+          navController.navigate(modelRoute(target.taskId, target.modelName, target.query)) {
             popUpTo(ROUTE_HOMESCREEN) { inclusive = false }
           }
         }
-        is GalleryDeepLinkTarget.OpenTask -> {
-          if (target.keepManagerOnStack) {
-            navController.navigate(
-              modelManagerRoute(ModelManagerEntry.FocusModel(modelName = target.modelName))
-            ) {
-              popUpTo(ROUTE_HOMESCREEN) { inclusive = false }
-            }
-            navController.navigate(modelRoute(target.taskId, target.modelName, target.query))
-          } else {
-            navController.navigate(modelRoute(target.taskId, target.modelName, target.query)) {
-              popUpTo(ROUTE_HOMESCREEN) { inclusive = false }
-            }
-          }
-        }
-        null -> Log.d(TAG, "Ignored deep link URI: scheme=${data.scheme}, host=${data.host}")
       }
+      null -> Log.d(TAG, "Ignored deep link URI: scheme=${data.scheme}, host=${data.host}")
     }
   }
 }

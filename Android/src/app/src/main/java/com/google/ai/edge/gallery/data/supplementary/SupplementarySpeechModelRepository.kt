@@ -43,8 +43,8 @@ import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.ensureActive
@@ -52,6 +52,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -114,7 +115,14 @@ internal constructor(
   private val inFlightLanguageQueries =
     ConcurrentHashMap<Pair<String, String>, Deferred<LanguageState>>()
 
-  private val knownModels = ConcurrentHashMap<String, Model>()
+  private val registrationLock = Any()
+  private val registrations = ConcurrentHashMap<String, Registration>()
+
+  // Only the allowlist establishes the lifetime of a speech model.
+  private class Registration(val model: Model)
+
+  private fun registrationFor(model: Model): Registration? =
+    registrations[model.name]?.takeIf { it.model.hasSameDownloadRevision(model) }
 
   /**
    * Runtime failures reported by [onEngineError], by model name. They replace the gate's answer
@@ -127,57 +135,64 @@ internal constructor(
   /** Evaluates pre-download gating conditions for [model]. */
   @CanIgnoreReturnValue
   suspend fun evaluateModel(model: Model, forceRefresh: Boolean = false): SpeechModelState =
+    evaluateModel(model, forceRefresh, expectedRegistration = null)
+
+  private suspend fun evaluateModel(
+    model: Model,
+    forceRefresh: Boolean,
+    expectedRegistration: Registration?,
+  ): SpeechModelState =
     withContext(ioDispatcher) {
-      knownModels[model.name] = model
-
-      // An expired transient failure is checked again from scratch, without the cached answer.
-      val errorExpired = expireTransientEngineError(model.name)
-      when {
-        forceRefresh -> {
-          modelCache.remove(model.name)
-          inFlightModelQueries.remove(model.name)?.cancel()
-        }
-        errorExpired -> modelCache.remove(model.name)
-        else -> {
-          val cached = modelCache[model.name]
-          if (cached != null && cached.isValid(currentTimeMillis()) && cached.state.isDefinite()) {
-            return@withContext engineErrors[model.name]?.error ?: cached.state
-          }
-        }
-      }
-
       val deferred =
-        inFlightModelQueries.computeIfAbsent(model.name) {
-          repositoryScope.async {
-            val currentJob = coroutineContext[Job]
-            try {
-              val gate = resolveGate(model)
-              val state =
-                if (gate != null) {
-                  gate.checkGate(model)
-                } else {
-                  evaluateFallbackModel(model)
-                }
+        synchronized(registrationLock) {
+          val registration = registrationFor(model)
+          if (
+            registration == null ||
+              (expectedRegistration != null && expectedRegistration !== registration)
+          ) {
+            return@withContext SpeechModelState.Checking
+          }
 
-              ensureActive()
-              val finalState = resolveWithLanguages(model, state)
-              if (finalState.isDefinite()) {
-                modelCache[model.name] = CachedState(finalState, currentTimeMillis())
-              } else {
-                modelCache.remove(model.name)
+          // An expired transient failure is checked again from scratch, without the cached answer.
+          val errorExpired = expireTransientEngineError(model.name)
+          when {
+            forceRefresh -> {
+              modelCache.remove(model.name)
+              inFlightModelQueries.remove(model.name)?.cancel()
+            }
+            errorExpired -> modelCache.remove(model.name)
+            else -> {
+              val cached = modelCache[model.name]
+              if (cached != null && cached.isValid(currentTimeMillis()) && cached.state.isDefinite()) {
+                return@withContext engineErrors[model.name]?.error ?: cached.state
               }
-              var publishedState = finalState
-              _modelStates.update { current ->
-                val state = engineErrors[model.name]?.error ?: finalState
-                publishedState = state
-                current + (model.name to state)
-              }
-              publishedState
-            } finally {
-              if (currentJob != null) {
+            }
+          }
+
+          inFlightModelQueries.computeIfAbsent(model.name) {
+            repositoryScope.async(start = CoroutineStart.LAZY) {
+              val currentJob = coroutineContext.job
+              try {
+                val gate = resolveGate(model)
+                val state = if (gate != null) gate.checkGate(model) else evaluateFallbackModel(model)
+
+                synchronized(registrationLock) publish@{
+                  ensureActive()
+                  if (registrations[model.name] !== registration) {
+                    return@publish SpeechModelState.Checking
+                  }
+                  val finalState = resolveWithLanguages(model, state)
+                  if (finalState.isDefinite()) {
+                    modelCache[model.name] = CachedState(finalState, currentTimeMillis())
+                  } else {
+                    modelCache.remove(model.name)
+                  }
+                  val publishedState = engineErrors[model.name]?.error ?: finalState
+                  _modelStates.update { it + (model.name to publishedState) }
+                  publishedState
+                }
+              } finally {
                 inFlightModelQueries.remove(model.name, currentJob)
-              } else {
-                inFlightModelQueries.remove(model.name)
               }
             }
           }
@@ -194,76 +209,84 @@ internal constructor(
     forceRefresh: Boolean = false,
   ): Map<String, LanguageState> =
     withContext(ioDispatcher) {
-      knownModels[model.name] = model
-
       val batchResults = mutableMapOf<String, LanguageState>()
       val pendingAwait = mutableListOf<Pair<String, Deferred<LanguageState>>>()
+      val registration =
+        synchronized(registrationLock) {
+          val current = registrationFor(model) ?: return@withContext emptyMap()
 
-      for (code in languageCodes) {
-        val key = model.name to code
-        if (forceRefresh) {
-          languageCache.remove(key)
-          inFlightLanguageQueries.remove(key)?.cancel()
-        } else {
-          val cached = languageCache[key]
-          if (cached != null && cached.isValid(currentTimeMillis()) && cached.state.isDefinite()) {
-            batchResults[code] = cached.state
-            continue
-          }
-        }
-
-        val deferred =
-          inFlightLanguageQueries.computeIfAbsent(key) {
-            repositoryScope.async {
-              val currentJob = coroutineContext[Job]
-              try {
-                val state = probeLanguageAvailability(model, code)
-                ensureActive()
-                if (state.isDefinite()) {
-                  languageCache[key] = CachedState(state, currentTimeMillis())
-                } else {
-                  languageCache.remove(key)
-                }
-                state
-              } finally {
-                if (currentJob != null) {
-                  inFlightLanguageQueries.remove(key, currentJob)
-                } else {
-                  inFlightLanguageQueries.remove(key)
-                }
+          for (code in languageCodes) {
+            val key = model.name to code
+            if (forceRefresh) {
+              languageCache.remove(key)
+              inFlightLanguageQueries.remove(key)?.cancel()
+            } else {
+              val cached = languageCache[key]
+              if (cached != null && cached.isValid(currentTimeMillis()) && cached.state.isDefinite()) {
+                batchResults[code] = cached.state
+                continue
               }
             }
+
+            val deferred =
+              inFlightLanguageQueries.computeIfAbsent(key) {
+                repositoryScope.async(start = CoroutineStart.LAZY) {
+                  val currentJob = coroutineContext.job
+                  try {
+                    val state = probeLanguageAvailability(model, code)
+                    synchronized(registrationLock) {
+                      ensureActive()
+                      if (registrations[model.name] === current) {
+                        if (state.isDefinite()) {
+                          languageCache[key] = CachedState(state, currentTimeMillis())
+                        } else {
+                          languageCache.remove(key)
+                        }
+                      }
+                    }
+                    state
+                  } finally {
+                    inFlightLanguageQueries.remove(key, currentJob)
+                  }
+                }
+              }
+            pendingAwait.add(code to deferred)
           }
-        pendingAwait.add(code to deferred)
-      }
+          current
+        }
 
       if (pendingAwait.isNotEmpty()) {
         val awaited = pendingAwait.map { it.second }.awaitAll()
         pendingAwait.forEachIndexed { index, (code, _) -> batchResults[code] = awaited[index] }
       }
 
-      // Single emission per batch for language states. A query that started before a download must
-      // not replace the download's progress with a stale answer.
-      _languageStates.update { current ->
-        val existing = current[model.name].orEmpty()
-        val fresh = batchResults.filter { (code, state) ->
-          !isStaleDuringDownload(existing[code], state)
+      synchronized(registrationLock) {
+        if (registrations[model.name] !== registration) {
+          return@withContext emptyMap()
         }
-        current + (model.name to (existing + fresh))
-      }
 
-      // Re-evaluate model state to reflect newly discovered installed languages.
-      val currentState = _modelStates.value[model.name]
-      if (currentState != null) {
-        val updatedModelState = resolveWithLanguages(model, currentState)
-        if (updatedModelState != currentState) {
-          modelCache[model.name] = CachedState(updatedModelState, currentTimeMillis())
-          // A runtime failure reported meanwhile keeps showing until it is cleared.
-          _modelStates.update { current ->
-            if (engineErrors.containsKey(model.name)) {
-              current
-            } else {
-              current + (model.name to updatedModelState)
+        // A query that started before a download must not replace the download's progress.
+        _languageStates.update { current ->
+          val existing = current[model.name].orEmpty()
+          val fresh = batchResults.filter { (code, state) ->
+            !isStaleDuringDownload(existing[code], state)
+          }
+          current + (model.name to (existing + fresh))
+        }
+
+        // Re-evaluate model state to reflect newly discovered installed languages.
+        val currentState = _modelStates.value[model.name]
+        if (currentState != null) {
+          val updatedModelState = resolveWithLanguages(model, currentState)
+          if (updatedModelState != currentState) {
+            modelCache[model.name] = CachedState(updatedModelState, currentTimeMillis())
+            // A runtime failure reported meanwhile keeps showing until it is cleared.
+            _modelStates.update { current ->
+              if (engineErrors.containsKey(model.name)) {
+                current
+              } else {
+                current + (model.name to updatedModelState)
+              }
             }
           }
         }
@@ -455,7 +478,8 @@ internal constructor(
   fun refreshOnResume() {
     repositoryScope.launch {
       val now = currentTimeMillis()
-      for ((_, model) in knownModels) {
+      for ((_, registration) in registrations) {
+        val model = registration.model
         val cached = modelCache[model.name]
         if (cached == null || !cached.isValid(now) || expireTransientEngineError(model.name)) {
           evaluateModel(model, forceRefresh = true)
@@ -478,7 +502,8 @@ internal constructor(
     // Updating Speech Services restarts the engines it runs, so earlier runtime failures are stale.
     engineErrors.clear()
     repositoryScope.launch {
-      for ((_, model) in knownModels) {
+      for ((_, registration) in registrations) {
+        val model = registration.model
         evaluateModel(model, forceRefresh = true)
         val trackedLocales = previousLanguages[model.name]
         if (!trackedLocales.isNullOrEmpty()) {
@@ -490,28 +515,37 @@ internal constructor(
 
   /** Notifies repository that a model asset was downloaded. */
   fun onModelDownloadCompleted(modelName: String) {
-    modelCache.remove(modelName)
-    inFlightModelQueries.remove(modelName)?.cancel()
-    // New assets replace whatever failed before.
-    engineErrors.remove(modelName)
-    val model = knownModels[modelName] ?: return
-    repositoryScope.launch { evaluateModel(model, forceRefresh = true) }
+    val registration =
+      synchronized(registrationLock) {
+        val current = registrations[modelName] ?: return
+        modelCache.remove(modelName)
+        inFlightModelQueries.remove(modelName)?.cancel()
+        // New assets replace whatever failed before.
+        engineErrors.remove(modelName)
+        current
+      }
+    repositoryScope.launch { evaluateModel(registration.model, true, registration) }
   }
 
   /** Notifies repository that a language pack was downloaded. */
   fun onLanguageDownloadCompleted(modelName: String, languageCode: String) {
-    val key = modelName to languageCode
-    inFlightLanguageQueries.remove(key)?.cancel()
-    languageCache[key] = CachedState(LanguageState.Installed(languageCode), currentTimeMillis())
-    _languageStates.update { current ->
-      val existing = current[modelName].orEmpty()
-      current + (modelName to (existing + (languageCode to LanguageState.Installed(languageCode))))
-    }
-    modelCache.remove(modelName)
-    // A newly installed voice may be what the engine failed on.
-    engineErrors.remove(modelName)
-    val model = knownModels[modelName] ?: return
-    repositoryScope.launch { evaluateModel(model, forceRefresh = true) }
+    val registration =
+      synchronized(registrationLock) {
+        val current = registrations[modelName] ?: return
+        val key = modelName to languageCode
+        inFlightLanguageQueries.remove(key)?.cancel()
+        val installed = LanguageState.Installed(languageCode)
+        languageCache[key] = CachedState(installed, currentTimeMillis())
+        _languageStates.update { states ->
+          val existing = states[modelName].orEmpty()
+          states + (modelName to (existing + (languageCode to installed)))
+        }
+        modelCache.remove(modelName)
+        // A newly installed voice may be what the engine failed on.
+        engineErrors.remove(modelName)
+        current
+      }
+    repositoryScope.launch { evaluateModel(registration.model, true, registration) }
   }
 
   /**
@@ -520,17 +554,30 @@ internal constructor(
    * them from the cache instead of waiting on Speech Services.
    */
   fun registerModels(models: List<Model>) {
-    // Forget models that left the allowlist, so resume and update refreshes skip them.
-    val names = models.map { it.name }.toSet()
-    knownModels.keys.retainAll(names)
-    modelCache.keys.retainAll(names)
-    languageCache.keys.retainAll { (modelName, _) -> modelName in names }
-    _modelStates.update { it.filterKeys { name -> name in names } }
-    _languageStates.update { it.filterKeys { name -> name in names } }
-    for (model in models) {
-      knownModels[model.name] = model
+    synchronized(registrationLock) {
+      val replacements = models.associateBy { it.name }
+      val superseded = registrations.keys.filter { name ->
+        val previous = registrations.getValue(name).model
+        val replacement = replacements[name]
+        replacement == null || !previous.hasSameDownloadRevision(replacement)
+      }.toSet()
+      for (name in superseded) {
+        registrations.remove(name)
+        modelCache.remove(name)
+        engineErrors.remove(name)
+        inFlightModelQueries.remove(name)?.cancel()
+      }
+      for (key in inFlightLanguageQueries.keys.filter { (name, _) -> name in superseded }) {
+        inFlightLanguageQueries.remove(key)?.cancel()
+      }
+      languageCache.keys.removeAll { (name, _) -> name in superseded }
+      _modelStates.update { it - superseded }
+      _languageStates.update { it - superseded }
+      for ((name, model) in replacements) {
+        registrations.computeIfAbsent(name) { Registration(model) }
+      }
+      _models.value = models.toList()
     }
-    _models.value = models.toList()
     prewarm(models)
   }
 
@@ -575,13 +622,17 @@ internal constructor(
    * shows [SpeechModelState.Checking] until the new answer arrives.
    */
   fun retryModel(model: Model) {
-    knownModels[model.name] = model
-    modelCache.remove(model.name)
-    engineErrors.remove(model.name)
-    _modelStates.update { current -> current + (model.name to SpeechModelState.Checking) }
+    val registration =
+      synchronized(registrationLock) {
+        val current = registrationFor(model) ?: return
+        modelCache.remove(model.name)
+        engineErrors.remove(model.name)
+        _modelStates.update { it + (model.name to SpeechModelState.Checking) }
+        current
+      }
     repositoryScope.launch {
       try {
-        val state = evaluateModel(model, forceRefresh = true)
+        val state = evaluateModel(model, true, registration)
         if (state.showsLanguagePacks() && installsLanguagePacksSeparately(model)) {
           refreshLanguagePacks(model, supportedLanguageCodes(model), forceRefresh = true)
         }
@@ -589,8 +640,12 @@ internal constructor(
         throw e
       } catch (e: Exception) {
         Log.w(TAG, "Failed to re-check supplementary model '${model.name}'", e)
-        _modelStates.update { current ->
-          current + (model.name to SpeechModelState.CheckFailed(e.message ?: "Check failed"))
+        synchronized(registrationLock) {
+          if (registrations[model.name] === registration) {
+            _modelStates.update {
+              it + (model.name to SpeechModelState.CheckFailed(e.message ?: "Check failed"))
+            }
+          }
         }
       }
     }
@@ -601,11 +656,13 @@ internal constructor(
    * Retry. The language shows [LanguageState.Checking] until the new answer arrives.
    */
   fun retryLanguage(model: Model, languageCode: String) {
-    knownModels[model.name] = model
-    languageCache.remove(model.name to languageCode)
-    _languageStates.update { current ->
-      val existing = current[model.name].orEmpty()
-      current + (model.name to (existing + (languageCode to LanguageState.Checking(languageCode))))
+    synchronized(registrationLock) {
+      if (registrationFor(model) == null) return
+      languageCache.remove(model.name to languageCode)
+      _languageStates.update { current ->
+        val existing = current[model.name].orEmpty()
+        current + (model.name to (existing + (languageCode to LanguageState.Checking(languageCode))))
+      }
     }
     repositoryScope.launch {
       try {
@@ -691,7 +748,7 @@ internal constructor(
     Log.i(TAG, "Clearing the runtime failure of '$modelName': ${record.error.reason}")
     if (leaveEngineError(modelName, record.error) == SpeechModelState.Checking) {
       modelCache.remove(modelName)
-      val model = knownModels[modelName] ?: return
+      val model = registrations[modelName]?.model ?: return
       repositoryScope.launch {
         try {
           evaluateModel(model)
@@ -770,11 +827,15 @@ internal constructor(
    * failed or its files were deleted.
    */
   fun invalidateModel(modelName: String) {
-    modelCache.remove(modelName)
-    val model = knownModels[modelName] ?: return
+    val registration =
+      synchronized(registrationLock) {
+        val current = registrations[modelName] ?: return
+        modelCache.remove(modelName)
+        current
+      }
     repositoryScope.launch {
       try {
-        evaluateModel(model, forceRefresh = true)
+        evaluateModel(registration.model, true, registration)
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {

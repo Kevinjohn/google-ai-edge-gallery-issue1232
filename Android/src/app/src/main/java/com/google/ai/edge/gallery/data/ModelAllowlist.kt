@@ -402,7 +402,9 @@ data class DeviceRequirements(
 
 /** The model allowlist. */
 data class ModelAllowlist(
-  val models: List<AllowedModel> = emptyList(),
+  /** A missing array is an invalid response. An explicit empty array clears the catalogue. */
+  @Suppress("AvoidNullableCollections")
+  val models: List<AllowedModel>? = null,
   /**
    * Device list for AICore models. Read as the [DeviceRequirementSets.AICORE_LLM] set; see
    * [DeviceRequirementRegistry].

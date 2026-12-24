@@ -53,6 +53,7 @@ import com.google.ai.edge.gallery.common.PermissionsResultListener
 import com.google.ai.edge.gallery.common.VirtualDevicePermissionsHost
 import com.google.ai.edge.gallery.ui.common.MobileDataDownloadConfirmationHost
 import com.google.ai.edge.gallery.ui.modelmanager.ModelManagerViewModel
+import com.google.ai.edge.gallery.ui.navigation.PendingGalleryLink
 import com.google.ai.edge.gallery.ui.theme.GalleryTheme
 import com.google.ai.edge.gallery.ui.theme.SystemBars
 import com.google.ai.edge.litertlm.ExperimentalApi
@@ -67,6 +68,7 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity(), VirtualDevicePermissionsHost {
 
   private val modelManagerViewModel: ModelManagerViewModel by viewModels()
+  private val pendingLink: PendingGalleryLink by viewModels()
   private val permissionsResultListeners = CopyOnWriteArraySet<PermissionsResultListener>()
   private var splashScreenAboutToExit: Boolean = false
   private var contentSet: Boolean = false
@@ -102,6 +104,8 @@ class MainActivity : ComponentActivity(), VirtualDevicePermissionsHost {
         intent.data = link.toUri()
       }
     }
+
+    pendingLink.onLaunch(intent.data)
 
     fun setContent() {
       if (contentSet) {
@@ -139,7 +143,7 @@ class MainActivity : ComponentActivity(), VirtualDevicePermissionsHost {
       contentSet = true
     }
 
-    modelManagerViewModel.loadModelAllowlist()
+    modelManagerViewModel.ensureModelAllowlistLoaded()
 
     // Show splash screen.
     val splashScreen = installSplashScreen()
@@ -212,6 +216,7 @@ class MainActivity : ComponentActivity(), VirtualDevicePermissionsHost {
         intent.data = link.toUri()
       }
     }
+    pendingLink.uri = intent.data
   }
 
   override fun onRequestPermissionsResult(

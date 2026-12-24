@@ -16,6 +16,9 @@
 
 package com.google.ai.edge.gallery.ui.common.tos
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import com.google.ai.edge.gallery.data.DataStoreRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -25,12 +28,15 @@ import javax.inject.Inject
 @HiltViewModel
 open class TosViewModel @Inject constructor(private val dataStoreRepository: DataStoreRepository) :
   ViewModel() {
+  private var tosAccepted by mutableStateOf(dataStoreRepository.isTosAccepted())
+
   open fun getIsTosAccepted(): Boolean {
-    return dataStoreRepository.isTosAccepted()
+    return tosAccepted
   }
 
   open fun acceptTos() {
     dataStoreRepository.acceptTos()
+    tosAccepted = true
   }
 
   open fun getIsGemmaTermsOfUseAccepted(): Boolean {

@@ -17,11 +17,16 @@
 package com.google.ai.edge.gallery.ui.modelmanager
 
 import android.content.ContextWrapper
+import android.os.SystemClock
+import android.view.MotionEvent
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.datastore.core.DataStore
 import androidx.lifecycle.viewModelScope
+import androidx.test.espresso.Espresso.pressBack
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.ai.edge.gallery.GalleryLifecycleProvider
@@ -52,6 +57,7 @@ import com.google.ai.edge.gallery.ui.theme.GalleryTheme
 import com.google.gson.Gson
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
@@ -73,21 +79,24 @@ class ModelManagerAllowlistRetryTest {
   private lateinit var directory: File
   private lateinit var viewModel: ModelManagerViewModel
   private lateinit var promptLab: LlmSingleTurnTask
+  private val downloads = PendingDownloadRepository()
+  private var imported = ImportedModel.newBuilder().setFileName("local.litertlm").build()
   private var connected = false
   private var fetchCalls = 0
   private var historyReads = 0
   private var onReadHistory: () -> List<String> = { emptyList() }
+  private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
   private val cache get() = File(directory, "model_allowlist.json")
 
   @Before
   fun setUp() {
-    val base = InstrumentationRegistry.getInstrumentation().targetContext
+    val base = context
     directory = File(base.cacheDir, "allowlist-test-${UUID.randomUUID()}").apply { check(mkdirs()) }
-    val context = object : ContextWrapper(base) {
+    val isolatedContext = object : ContextWrapper(base) {
       override fun getFilesDir(): File = directory
       override fun getExternalFilesDir(type: String?): File = directory
     }
-    promptLab = LlmSingleTurnTask(context)
+    promptLab = LlmSingleTurnTask(isolatedContext)
     val userData = InMemoryDataStore(UserData.getDefaultInstance())
     val defaults =
       DefaultDataStoreRepository(
@@ -103,18 +112,17 @@ class ModelManagerAllowlistRetryTest {
         return onReadHistory()
       }
 
-      override fun readImportedModels() =
-        listOf(ImportedModel.newBuilder().setFileName("local.litertlm").build())
+      override fun readImportedModels() = listOf(imported)
     }
     viewModel =
       ModelManagerViewModel(
-        downloadRepository = EmptyDownloadRepository,
+        downloadRepository = downloads,
         dataStoreRepository = repository,
         lifecycleProvider = GalleryLifecycleProvider(),
         customTasks = setOf(promptLab),
         systemPromptRepository = SystemPromptRepository(userData),
         huggingFaceApiClient = HuggingFaceApiClient(Dispatchers.IO),
-        context = context,
+        context = isolatedContext,
         downloaders = emptyMap(),
         networkStateProvider =
           object : NetworkStateProvider {
@@ -126,7 +134,7 @@ class ModelManagerAllowlistRetryTest {
     viewModel.allowlistLoadingDispatcher = Dispatchers.Unconfined
     viewModel.allowlistFetcher = {
       fetchCalls++
-      JsonObjAndTextContent(ModelAllowlist(), """{"models":[]}""")
+      JsonObjAndTextContent(ModelAllowlist(models = emptyList()), """{"models":[]}""")
     }
   }
 
@@ -147,20 +155,7 @@ class ModelManagerAllowlistRetryTest {
     assertTrue(promptLab.task.models.isEmpty())
     assertEquals("{}", cache.readText())
 
-    val terms = TosViewModel(viewModel.dataStoreRepository).apply { acceptTos() }
-    compose.setContent {
-      GalleryTheme {
-        HomeScreen(
-          modelManagerViewModel = viewModel,
-          tosViewModel = terms,
-          navigateToTaskScreen = { error("Unexpected navigation") },
-          onModelsClicked = { error("Unexpected navigation") },
-          onNotificationsClicked = { error("Unexpected navigation") },
-          enableAnimation = false,
-        )
-      }
-    }
-    val context = InstrumentationRegistry.getInstrumentation().targetContext
+    showHome()
     compose.onNodeWithText(context.getString(R.string.cancel)).performClick()
     compose.waitForIdle()
     assertNull(viewModel.uiState.value.allowlistError)
@@ -176,6 +171,194 @@ class ModelManagerAllowlistRetryTest {
     assertEquals("local.litertlm", promptLab.task.models.single().name)
     assertEquals(2, fetchCalls)
     assertEquals("""{"models":[]}""", cache.readText())
+  }
+
+  @Test
+  fun cancelKeepsRecoveryActionWithLocalTaskAndDownloadedModel() {
+    runDismissalRecoveryJourney(Dismissal.CANCEL)
+  }
+
+  @Test
+  fun backKeepsRecoveryActionWithLocalTaskAndDownloadedModel() {
+    runDismissalRecoveryJourney(Dismissal.BACK)
+  }
+
+  @Test
+  fun outsideTapKeepsRecoveryActionWithLocalTaskAndDownloadedModel() {
+    runDismissalRecoveryJourney(Dismissal.OUTSIDE)
+  }
+
+  @Test
+  fun storageReadErrorShowsStorageGuidanceAndRetryAfterDismissal() {
+    check(cache.mkdir())
+    viewModel.loadModelAllowlist()
+    assertEquals(AllowlistError.STORAGE, viewModel.uiState.value.allowlistError)
+
+    showHome()
+    compose.onNodeWithText(context.getString(R.string.cancel)).performClick()
+    compose.waitForIdle()
+
+    compose.onNodeWithText(context.getString(R.string.model_list_storage_error)).assertIsDisplayed()
+    compose.onNodeWithTag("allowlist-retry").assertIsDisplayed()
+    compose.onNodeWithText(context.getString(R.string.error_internet_connection)).assertDoesNotExist()
+    assertEquals(1, historyReads)
+    assertEquals(0, fetchCalls)
+    assertTrue(promptLab.task.models.any { it.name == "local.litertlm" })
+
+    check(cache.delete())
+    connected = true
+    viewModel.allowlistFetcher = {
+      fetchCalls++
+      val json = downloadedCatalogueJson()
+      JsonObjAndTextContent(Gson().fromJson(json, ModelAllowlist::class.java), json)
+    }
+    compose.onNodeWithTag("allowlist-retry").performClick()
+    compose.waitForIdle()
+    assertNull(viewModel.uiState.value.dismissedAllowlistError)
+    assertEquals(1, fetchCalls)
+    assertEquals(downloadedCatalogueJson(), cache.readText())
+    assertEquals(1, promptLab.task.models.count { it.name == "local.litertlm" })
+  }
+
+  @Test
+  fun saveFailureShowsNonmodalWarningWithUsableCatalogue() {
+    connected = true
+    check(cache.mkdir())
+    viewModel.allowlistFetcher = {
+      fetchCalls++
+      val json = downloadedCatalogueJson()
+      JsonObjAndTextContent(Gson().fromJson(json, ModelAllowlist::class.java), json)
+    }
+    viewModel.loadModelAllowlist()
+    assertEquals(AllowlistError.SAVE, viewModel.uiState.value.dismissedAllowlistError)
+    assertNull(viewModel.uiState.value.allowlistError)
+    assertTrue(viewModel.uiState.value.catalogueAvailable)
+
+    showHome()
+    compose.onNodeWithText(context.getString(R.string.model_list_save_error)).assertIsDisplayed()
+    compose.onNodeWithTag("allowlist-retry").assertIsDisplayed()
+    compose.onNodeWithText(context.getString(R.string.model_list_load_failed)).assertDoesNotExist()
+    assertEquals(1, fetchCalls)
+    assertTrue(promptLab.task.models.any { it.name == "demo" })
+    assertTrue(cache.isDirectory)
+  }
+
+  private fun runDismissalRecoveryJourney(dismissal: Dismissal) {
+    viewModel.loadModelAllowlist()
+    assertEquals(AllowlistError.UNAVAILABLE, viewModel.uiState.value.allowlistError)
+    assertEquals(1, historyReads)
+    assertEquals(0, fetchCalls)
+    assertEquals("local.litertlm", promptLab.task.models.single().name)
+
+    showHome()
+    when (dismissal) {
+      Dismissal.CANCEL -> compose.onNodeWithText(context.getString(R.string.cancel)).performClick()
+      Dismissal.BACK -> pressBack()
+      Dismissal.OUTSIDE -> tapOutsideDialog()
+    }
+    compose.waitForIdle()
+
+    assertNull(viewModel.uiState.value.allowlistError)
+    assertEquals(AllowlistError.UNAVAILABLE, viewModel.uiState.value.dismissedAllowlistError)
+    assertFalse(viewModel.uiState.value.loadingModelAllowlist)
+    compose.onNodeWithText(context.getString(R.string.cancel)).assertDoesNotExist()
+    compose.onNodeWithText(context.getString(R.string.error_internet_connection)).assertIsDisplayed()
+    compose.onNodeWithTag("allowlist-retry").assertIsDisplayed()
+    assertEquals(1, historyReads)
+    assertEquals(0, fetchCalls)
+    assertEquals("local.litertlm", promptLab.task.models.single().name)
+    viewModel.ensureModelAllowlistLoaded()
+    assertEquals(1, historyReads)
+    assertEquals(0, fetchCalls)
+
+    connected = true
+    val downloadedModelFile = File(directory, "demo/v1/demo.bin").apply {
+      check(parentFile!!.mkdirs())
+      writeBytes(ByteArray(100))
+    }
+    assertTrue(downloadedModelFile.isFile)
+    viewModel.allowlistFetcher = {
+      fetchCalls++
+      null
+    }
+    compose.onNodeWithTag("allowlist-retry").performClick()
+    compose.waitForIdle()
+    assertEquals(AllowlistError.UNAVAILABLE, viewModel.uiState.value.dismissedAllowlistError)
+    assertFalse(viewModel.uiState.value.loadingModelAllowlist)
+    compose.onNodeWithTag("allowlist-retry").assertIsDisplayed()
+    assertEquals(1, historyReads)
+    assertEquals(1, fetchCalls)
+
+    val fetchGate = CompletableDeferred<Unit>()
+    viewModel.allowlistFetcher = {
+      fetchCalls++
+      fetchGate.await()
+      val json = downloadedCatalogueJson()
+      JsonObjAndTextContent(Gson().fromJson(json, ModelAllowlist::class.java), json)
+    }
+    compose.onNodeWithTag("allowlist-retry").performClick()
+    compose.waitForIdle()
+    assertTrue(viewModel.uiState.value.loadingModelAllowlist)
+    compose.onNodeWithTag("allowlist-retry").assertDoesNotExist()
+    viewModel.loadModelAllowlist()
+    assertEquals(2, fetchCalls)
+    fetchGate.complete(Unit)
+    compose.waitForIdle()
+    assertNull(viewModel.uiState.value.allowlistError)
+    assertNull(viewModel.uiState.value.dismissedAllowlistError)
+    assertEquals(2, historyReads)
+    assertEquals(2, fetchCalls)
+    assertEquals(downloadedCatalogueJson(), cache.readText())
+    assertEquals(1, promptLab.task.models.count { it.name == "local.litertlm" })
+    assertEquals("v1", viewModel.getModelByName("demo")?.downloadInfo?.version)
+    assertEquals(
+      ModelDownloadStatusType.SUCCEEDED,
+      viewModel.uiState.value.modelDownloadStatus["demo"]?.status,
+    )
+    assertEquals(1, promptLab.task.models.count { it.name == "demo" })
+    compose.onNodeWithTag("allowlist-retry").assertDoesNotExist()
+  }
+
+  private fun showHome() {
+    val terms = TosViewModel(viewModel.dataStoreRepository).apply { acceptTos() }
+    compose.setContent {
+      GalleryTheme {
+        HomeScreen(
+          modelManagerViewModel = viewModel,
+          tosViewModel = terms,
+          navigateToTaskScreen = { error("Unexpected navigation") },
+          onModelsClicked = { error("Unexpected navigation") },
+          onNotificationsClicked = { error("Unexpected navigation") },
+          enableAnimation = false,
+        )
+      }
+    }
+  }
+
+  private fun tapOutsideDialog() {
+    val instrumentation = InstrumentationRegistry.getInstrumentation()
+    val display = instrumentation.targetContext.resources.displayMetrics
+    val down = SystemClock.uptimeMillis()
+    for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+      val event =
+        MotionEvent.obtain(
+          down, SystemClock.uptimeMillis(), action, display.widthPixels / 2f, display.heightPixels / 5f, 0
+        )
+      try {
+        instrumentation.sendPointerSync(event)
+      } finally {
+        event.recycle()
+      }
+    }
+  }
+
+  private fun downloadedCatalogueJson() =
+    """{"models":[{"name":"demo","modelId":"demo/demo","modelFile":"demo.bin","commitHash":"v1","sizeInBytes":100,"description":"Demo","taskTypes":["llm_prompt_lab"]}]}"""
+
+  private enum class Dismissal {
+    CANCEL,
+    BACK,
+    OUTSIDE,
   }
 
   @Test
@@ -251,6 +434,56 @@ class ModelManagerAllowlistRetryTest {
   }
 
   @Test
+  fun offlineMissObservesImportAndSuccessfulRetryCancelsUnknownWorker() {
+    imported = imported.toBuilder().setFileSize(128).setUrl("https://example.invalid/local.litertlm").build()
+    downloads.pending =
+      listOf(
+        PendingDownload(
+          workerId = UUID.randomUUID(),
+          modelName = "local.litertlm",
+          isExtraDataOnly = false,
+          version = "_",
+        ),
+        PendingDownload(
+          workerId = UUID.randomUUID(),
+          modelName = "catalogue-model",
+          isExtraDataOnly = false,
+          version = "v1",
+        ),
+      )
+    viewModel.loadModelAllowlist()
+    InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+    assertEquals("local.litertlm", promptLab.task.models.single().name)
+    assertEquals(1, downloads.registrations.size)
+    assertEquals(1, downloads.observationCalls)
+    assertTrue(downloads.cancelled.isEmpty())
+    assertEquals(
+      ModelDownloadStatusType.IN_PROGRESS,
+      viewModel.uiState.value.modelDownloadStatus["local.litertlm"]?.status,
+    )
+
+    viewModel.loadModelAllowlist()
+    InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+    assertEquals(1, downloads.registrations.size)
+    assertEquals(1, downloads.observationCalls)
+    assertTrue(downloads.cancelled.isEmpty())
+
+    connected = true
+    viewModel.loadModelAllowlist()
+    InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+
+    assertEquals(1, downloads.registrations.size)
+    assertEquals(2, downloads.observationCalls)
+    assertEquals(listOf("catalogue-model"), downloads.cancelled.map { it.modelName })
+    assertEquals(1, promptLab.task.models.count { it.name == "local.litertlm" })
+    downloads.complete()
+    assertEquals(
+      ModelDownloadStatusType.SUCCEEDED,
+      viewModel.uiState.value.modelDownloadStatus["local.litertlm"]?.status,
+    )
+  }
+
+  @Test
   fun cancellationDuringHistoryReadLeavesTasksAndCacheUntouched() {
     connected = true
     onReadHistory = {
@@ -265,7 +498,7 @@ class ModelManagerAllowlistRetryTest {
   }
 }
 
-private class InMemoryDataStore<T>(initial: T) : DataStore<T> {
+internal class InMemoryDataStore<T>(initial: T) : DataStore<T> {
   private val state = MutableStateFlow(initial)
   override val data: Flow<T> = state
 
@@ -276,7 +509,17 @@ private class InMemoryDataStore<T>(initial: T) : DataStore<T> {
   }
 }
 
-private object EmptyDownloadRepository : DownloadRepository {
+private class PendingDownloadRepository : DownloadRepository {
+  var pending: List<PendingDownload> = emptyList()
+  val registrations = mutableMapOf<UUID, () -> Unit>()
+
+  fun complete() {
+    registrations.values.single().invoke()
+  }
+
+  val cancelled = mutableListOf<PendingDownload>()
+  var observationCalls = 0
+
   override fun downloadModel(
     task: Task?,
     model: Model,
@@ -284,19 +527,36 @@ private object EmptyDownloadRepository : DownloadRepository {
     onStatusUpdated: (Model, ModelDownloadStatus) -> Unit,
   ) = error("Unexpected model download")
 
-  override fun cancelDownloadModel(model: Model) = error("Unexpected model download cancellation")
+  override fun cancelDownloadModel(model: Model) = error("Unexpected model cancellation")
 
-  override fun getPendingDownloads(onResult: (List<PendingDownload>) -> Unit) = onResult(emptyList())
+  override fun getPendingDownloads(onResult: (List<PendingDownload>) -> Unit) = onResult(pending)
 
   override fun observePendingDownload(
     pendingDownload: PendingDownload,
     task: Task?,
     model: Model,
     onStatusUpdated: (Model, ModelDownloadStatus) -> Unit,
-  ) = error("Unexpected pending download observation")
+  ) {
+    observationCalls++
+    registrations[pendingDownload.workerId] = {
+      onStatusUpdated(
+        model,
+        ModelDownloadStatus(ModelDownloadStatusType.SUCCEEDED, receivedBytes = 128, totalBytes = 128),
+      )
+    }
+    onStatusUpdated(
+      model,
+      ModelDownloadStatus(
+        ModelDownloadStatusType.IN_PROGRESS,
+        receivedBytes = 16,
+        totalBytes = 128,
+      ),
+    )
+  }
 
-  override fun cancelPendingDownload(pendingDownload: PendingDownload) =
-    error("Unexpected pending download cancellation")
+  override fun cancelPendingDownload(pendingDownload: PendingDownload) {
+    cancelled.add(pendingDownload)
+  }
 
   override fun downloadExtraDataFiles(
     task: Task?,

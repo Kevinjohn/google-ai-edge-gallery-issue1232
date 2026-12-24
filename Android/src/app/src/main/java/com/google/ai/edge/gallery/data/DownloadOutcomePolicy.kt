@@ -39,6 +39,8 @@ data class PendingDownload(
   val taskId: String? = null,
   /** The version (commit hash) of the model being downloaded, or null if the work has no tag. */
   val version: String? = null,
+  /** A running observer knows the files even if the catalogue reused the same version tag. */
+  val observedModel: Model? = null,
 ) {
   companion object {
     /**

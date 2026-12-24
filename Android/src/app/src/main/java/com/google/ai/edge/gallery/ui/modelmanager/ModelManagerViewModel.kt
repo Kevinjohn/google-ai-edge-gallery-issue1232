@@ -100,13 +100,10 @@ import com.google.ai.edge.gallery.services.tts.TtsSettingsRepository
 import com.google.ai.edge.gallery.services.tts.TtsSettingsUiState
 import com.google.ai.edge.gallery.ui.common.isMemoryLow
 import com.google.ai.edge.litertlm.Contents
-import com.google.gson.Gson
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import java.io.IOException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.util.Locale
 import java.util.Optional
 import java.util.concurrent.ConcurrentHashMap
@@ -222,6 +219,9 @@ internal fun ModelDownloadStatus.keepingPauseReason(
 
 enum class AllowlistError {
   UNAVAILABLE,
+  MALFORMED,
+  STORAGE,
+  SAVE,
   LOCAL,
 }
 
@@ -240,6 +240,12 @@ data class ModelManagerUiState(
 
   /** Why the model list could not be loaded, if the user has not dismissed the error. */
   val allowlistError: AllowlistError? = null,
+
+  /** Recovery stays available alongside local tasks after the dialog is dismissed. */
+  val dismissedAllowlistError: AllowlistError? = null,
+
+  /** A complete list can resolve model links even if saving its offline copy failed. */
+  val catalogueAvailable: Boolean = false,
 
   /**
    * Whether to show a warning that the model allowlist was loaded from the local test file at
@@ -569,6 +575,9 @@ constructor(
       uiStateProvider = { _uiState.value },
       availableStorageBytesProvider = { availableStorageBytesProvider() },
     )
+
+  /** Serializes model publication with callbacks that mutate files, flags, status, or speech state. */
+  internal val modelPublicationLock = Any()
 
   internal val _audioConfigOnboardingDismissedInSession = MutableStateFlow(false)
   /** Whether the Audio Config onboarding tooltip has been dismissed during this app session. */
@@ -1326,32 +1335,35 @@ constructor(
     downloadPlanner.getModelFamily(model, modelVariants)
 
   fun syncExtraDataAcrossFamily(model: Model, modelVariants: List<Model> = emptyList()) {
-    val family = getModelFamily(model, modelVariants)
-    val sourceModel = family.firstOrNull { storageManager.isExtraDataPresentOnDisk(it) } ?: return
-    for (targetVariant in family) {
-      if (
-        targetVariant.name != sourceModel.name &&
-          (uiState.value.modelDownloadStatus[targetVariant.name]?.status ==
-            ModelDownloadStatusType.SUCCEEDED || targetVariant.name == model.name)
-      ) {
-        storageManager.copyExtraDataFiles(sourceModel = sourceModel, targetVariant = targetVariant)
+    synchronized(modelPublicationLock) {
+      if (!isCurrentDownloadModel(model)) return
+      // A captured sibling may have been replaced even when the target is unchanged.
+      val family = getModelFamily(model, modelVariants).filter(::isCurrentDownloadModel)
+      val sourceModel = family.firstOrNull { storageManager.isExtraDataPresentOnDisk(it) } ?: return
+      for (targetVariant in family) {
+        if (
+          targetVariant.name != sourceModel.name &&
+            (uiState.value.modelDownloadStatus[targetVariant.name]?.status ==
+              ModelDownloadStatusType.SUCCEEDED || targetVariant.name == model.name)
+        ) {
+          storageManager.copyExtraDataFiles(sourceModel = sourceModel, targetVariant = targetVariant)
+        }
       }
     }
   }
 
-  // A download observer can outlive the catalogue revision it was registered for.
-  private fun ModelManagerUiState.isSuperseded(model: Model): Boolean {
-    if (model.downloadInfo.imported) return false
-    if (tasks.isNotEmpty() && model.name !in modelDownloadStatus) return true
-    return _allowlistModels.any { it.name == model.name && it.downloadInfo != model.downloadInfo }
-  }
+  /** Call under [modelPublicationLock] so a replacement cannot interleave with a status write. */
+  internal fun isCurrentDownloadModel(model: Model): Boolean =
+    isCurrentModelRevision(model, _allowlistModels, _uiState.value.tasks)
 
   fun setExtraDataDownloadStatus(curModel: Model, status: ModelDownloadStatus) {
-    _uiState.update { currentState ->
-      if (currentState.isSuperseded(curModel)) return@update currentState
-      val curStatus = currentState.extraDataDownloadStatus.toMutableMap()
-      curStatus[curModel.name] = status
-      currentState.copy(extraDataDownloadStatus = curStatus)
+    synchronized(modelPublicationLock) {
+      if (!isCurrentDownloadModel(curModel)) return
+      _uiState.update { currentState ->
+        val curStatus = currentState.extraDataDownloadStatus.toMutableMap()
+        curStatus[curModel.name] = status
+        currentState.copy(extraDataDownloadStatus = curStatus)
+      }
     }
   }
 
@@ -1428,11 +1440,14 @@ constructor(
     targetModel: Model,
     family: List<Model>,
   ): (Model, ModelDownloadStatus) -> Unit = { _, status ->
-    if (status.status == ModelDownloadStatusType.SUCCEEDED) {
-      syncExtraDataAcrossFamily(targetModel, family)
-    }
-    for (m in family) {
-      setExtraDataDownloadStatus(m, status)
+    synchronized(modelPublicationLock) {
+      if (!isCurrentDownloadModel(targetModel)) return@synchronized
+      if (status.status == ModelDownloadStatusType.SUCCEEDED) {
+        syncExtraDataAcrossFamily(targetModel, family)
+      }
+      for (m in family) {
+        setExtraDataDownloadStatus(m, status)
+      }
     }
   }
 
@@ -1770,7 +1785,11 @@ constructor(
   }
 
   fun setDownloadStatus(curModel: Model, status: ModelDownloadStatus) {
-    if (_uiState.value.isSuperseded(curModel)) return
+    synchronized(modelPublicationLock) { setDownloadStatusLocked(curModel, status) }
+  }
+
+  private fun setDownloadStatusLocked(curModel: Model, status: ModelDownloadStatus) {
+    if (!isCurrentDownloadModel(curModel)) return
     // A download that ended without an auth error leaves nothing to ask the user about.
     if (
       status.authError == null &&
@@ -1832,7 +1851,6 @@ constructor(
 
     var isProgressUpdate = false
     _uiState.update { currentState ->
-      if (currentState.isSuperseded(curModel)) return@update currentState
       isProgressUpdate =
         isDownloadProgressUpdate(
           previous = currentState.modelDownloadStatus[curModel.name],
@@ -2396,14 +2414,16 @@ constructor(
    * them. Partially downloaded models of tasks with no pending download are restarted, resuming
    * from their partial file. Supplementary models are only attached to.
    */
-  private fun processPendingDownloads() {
+  private fun processPendingDownloads(catalogueAvailable: Boolean) {
     downloadRepository.getPendingDownloads { pendingDownloads ->
       viewModelScope.launch(Dispatchers.Main) {
         val tokenStatusAndData = getTokenStatusAndData()
         val plan =
-          downloadPlanner.planPendingDownloads(
+          planPendingDownloads(
+            tasks = uiState.value.tasks,
             pendingDownloads = pendingDownloads,
             supplementaryModels = _supplementaryModels,
+            catalogueAvailable = catalogueAvailable,
           )
 
         // Attach to all the pending downloads first, so that they show as running, with the bytes
@@ -2422,6 +2442,7 @@ constructor(
           downloadPlanner.autoResumablePartialModels(
             pendingDownloads = pendingDownloads,
             supplementaryModels = _supplementaryModels,
+            catalogueAvailable = catalogueAvailable,
           )) {
           val task = resumable.task
           val model = resumable.model
@@ -2493,13 +2514,22 @@ constructor(
     }
   }
 
+  /** A recreated activity shares the existing attempt, including any dismissed error. */
+  fun ensureModelAllowlistLoaded() {
+    synchronized(allowlistLoadJobLock) {
+      if (loadModelAllowlistJob == null) loadModelAllowlist()
+    }
+  }
+
   fun loadModelAllowlist() {
     synchronized(allowlistLoadJobLock) {
       if (loadModelAllowlistJob?.isActive == true) {
         Log.d(TAG, "loadModelAllowlist: Load already in progress; keeping active job.")
         return
       }
-      _uiState.update { it.copy(loadingModelAllowlist = true, allowlistError = null) }
+      _uiState.update {
+        it.copy(loadingModelAllowlist = true, allowlistError = null, dismissedAllowlistError = null)
+      }
 
       loadModelAllowlistJob =
         viewModelScope.launch(allowlistLoadingDispatcher) {
@@ -2525,6 +2555,8 @@ constructor(
               }
 
               var remoteContent: String? = null
+              val currentListAvailable = _uiState.value.catalogueAvailable
+              var cacheError = AllowlistError.UNAVAILABLE
               val modelAllowlist =
                 testAllowlist
                   ?: loadRemoteOrCachedAllowlist(
@@ -2535,20 +2567,36 @@ constructor(
                       allowlistFetcher(url)
                     },
                     readCache = {
-                      Log.d(TAG, "Trying the saved model allowlist")
-                      readModelAllowlistFromDisk()
+                      if (currentListAvailable) {
+                        // Retrying a failed save must not replace the current list with older data.
+                        null
+                      } else {
+                        Log.d(TAG, "Trying the saved model allowlist")
+                        readModelAllowlistFromDisk { cacheError = it }
+                      }
                     },
                     onRemote = { remoteContent = it },
                   )
 
               coroutineContext.ensureActive()
+              // A failed retry leaves the existing local tasks and their downloads alone.
+              if (
+                modelAllowlist == null &&
+                  (currentListAvailable || _uiState.value.tasks.isNotEmpty())
+              ) {
+                _uiState.update {
+                  it.copy(loadingModelAllowlist = false, dismissedAllowlistError = cacheError)
+                }
+                return@launch
+              }
               // Prepare imported models even on a cache miss. Cancel only dismisses the dialog.
               val allowlist = modelAllowlist ?: ModelAllowlist()
+              val modelsToLoad = allowlist.models.orEmpty()
               val deviceRequirements = DeviceRequirementRegistry.from(allowlist)
               val device = deviceProvider()
               Log.d(
                 TAG,
-                "loadModelAllowlist: Converting models. Total models: ${allowlist.models.size}",
+                "loadModelAllowlist: Converting models. Total models: ${modelsToLoad.size}",
               )
               val liveTasks = getActiveCustomTasks().map { it.task }
               // Stage changes privately. A cancelled or failed read must leave shared tasks alone.
@@ -2565,7 +2613,7 @@ constructor(
               val convertedModels = mutableListOf<Model>()
               val convertedSupplementaryModels = mutableListOf<Model>()
               val taskTypesByModel = linkedMapOf<Model, List<String>>()
-              for (allowedModel in allowlist.models) {
+              for (allowedModel in modelsToLoad) {
                 if (allowedModel.disabled == true) {
                   continue
                 }
@@ -2684,11 +2732,13 @@ constructor(
               val tasksById = curTasks.associateBy { it.id }
               processTasks(tasksById)
               val beforeRead = _uiState.value
-              val previousFiles = _allowlistModels.associate { it.name to it.downloadInfo }
-              val nextFiles = convertedModels.associate { it.name to it.downloadInfo }
+              val previousModels = _allowlistModels.associateBy { it.name }
+              val nextModels = convertedModels.associateBy { it.name }
               val changedFiles =
-                (previousFiles.keys + nextFiles.keys).filterTo(mutableSetOf()) {
-                  previousFiles[it] != nextFiles[it]
+                (previousModels.keys + nextModels.keys).filterTo(mutableSetOf()) { name ->
+                  val previous = previousModels[name]
+                  val next = nextModels[name]
+                  previous == null || next == null || !previous.hasSameDownloadRevision(next)
                 }
               val prepared =
                 createUiState(
@@ -2700,53 +2750,57 @@ constructor(
               val unchanged = prepared.modelDownloadStatus.keys - changedFiles
 
               coroutineContext.ensureActive()
-              remoteContent?.let { saveModelAllowlistToDisk(it) }
-              coroutineContext.ensureActive()
-              if (modelAllowlist != null) {
-                registerAllowlistSpeechModels(convertedSupplementaryModels)
+              val saveFailed = remoteContent?.let { !saveModelAllowlistToDisk(it) } == true
+              // Once publication starts, do not split the task and status updates on cancellation.
+              synchronized(modelPublicationLock) {
+                coroutineContext.ensureActive()
+                if (modelAllowlist != null) {
+                  registerAllowlistSpeechModels(convertedSupplementaryModels)
+                }
+                _allowlistModels = convertedModels
+                _supplementaryModels.clear()
+                _supplementaryModels.addAll(convertedSupplementaryModels)
+                for (task in liveTasks) {
+                  val models = tasksById.getValue(task.id).models
+                  models.forEach { it.preProcess() }
+                  task.models.clear()
+                  task.models.addAll(models)
+                }
+                val ready =
+                  prepared.copy(
+                    loadingModelAllowlist = false,
+                    allowlistError = if (modelAllowlist == null) cacheError else null,
+                    dismissedAllowlistError = if (saveFailed) AllowlistError.SAVE else null,
+                    catalogueAvailable = modelAllowlist != null,
+                    tasksByCategory = groupTasksByCategory(),
+                    showLocalTestAllowlistDialog = loadedFromTestAllowlist,
+                  )
+                _uiState.update { current ->
+                  ready.copy(
+                    modelDownloadStatus =
+                      ready.modelDownloadStatus.withUpdatesSince(
+                        beforeRead.modelDownloadStatus,
+                        current.modelDownloadStatus,
+                        unchanged,
+                      ),
+                    extraDataDownloadStatus =
+                      ready.extraDataDownloadStatus.withUpdatesSince(
+                        beforeRead.extraDataDownloadStatus,
+                        current.extraDataDownloadStatus,
+                        unchanged,
+                      ),
+                    languagePackStatus = current.languagePackStatus.filterKeys { it in unchanged },
+                    downloadOptionalComponents = current.downloadOptionalComponents,
+                    lastMainModelByTaskId = ready.lastMainModelByTaskId + current.lastMainModelByTaskId,
+                  )
+                }
               }
-              coroutineContext.ensureActive()
-              _allowlistModels = convertedModels
-              _supplementaryModels.clear()
-              _supplementaryModels.addAll(convertedSupplementaryModels)
-              for (task in liveTasks) {
-                val models = tasksById.getValue(task.id).models
-                models.forEach { it.preProcess() }
-                task.models.clear()
-                task.models.addAll(models)
-              }
-              val ready =
-                prepared.copy(
-                  loadingModelAllowlist = false,
-                  allowlistError = if (modelAllowlist == null) AllowlistError.UNAVAILABLE else null,
-                  tasksByCategory = groupTasksByCategory(),
-                  showLocalTestAllowlistDialog = loadedFromTestAllowlist,
-                )
-              coroutineContext.ensureActive()
-              _uiState.update { current ->
-                ready.copy(
-                  modelDownloadStatus =
-                    ready.modelDownloadStatus.withUpdatesSince(
-                      beforeRead.modelDownloadStatus,
-                      current.modelDownloadStatus,
-                      unchanged,
-                    ),
-                  extraDataDownloadStatus =
-                    ready.extraDataDownloadStatus.withUpdatesSince(
-                      beforeRead.extraDataDownloadStatus,
-                      current.extraDataDownloadStatus,
-                      unchanged,
-                    ),
-                  downloadOptionalComponents = current.downloadOptionalComponents,
-                  lastMainModelByTaskId = ready.lastMainModelByTaskId + current.lastMainModelByTaskId,
-                )
-              }
-              if (modelAllowlist == null) return@launch
 
               // Process pending downloads.
               Log.d(TAG, "loadModelAllowlist: Processing pending downloads")
               coroutineContext.ensureActive()
-              processPendingDownloads()
+              processPendingDownloads(catalogueAvailable = modelAllowlist != null)
+              if (modelAllowlist == null) return@launch
 
               // Start auto-downloads for models configured with autoDownloadsOnStartup.
               Log.d(TAG, "loadModelAllowlist: Starting auto-download models")
@@ -2774,7 +2828,10 @@ constructor(
   }
 
   fun clearLoadModelAllowlistError() {
-    _uiState.update { it.copy(allowlistError = null) }
+    _uiState.update { state ->
+      val error = state.allowlistError ?: return@update state
+      state.copy(allowlistError = null, dismissedAllowlistError = error)
+    }
   }
 
   private fun isConnectedForAllowlist(): Boolean =
@@ -2796,36 +2853,29 @@ constructor(
     lifecycleProvider.isAppInForeground = foreground
   }
 
-  private suspend fun saveModelAllowlistToDisk(modelAllowlistContent: String) {
+  private suspend fun saveModelAllowlistToDisk(modelAllowlistContent: String): Boolean {
     try {
       Log.d(TAG, "Saving model allowlist to disk...")
       replaceAllowlist(File(modelsDir, MODEL_ALLOWLIST_FILENAME), modelAllowlistContent)
       Log.d(TAG, "Done: saving model allowlist to disk.")
+      return true
     } catch (e: SecurityException) {
       Log.w(TAG, "Access denied when saving the model allowlist", e)
     } catch (e: IOException) {
       Log.w(TAG, "Failed to write model allowlist to disk", e)
     }
+    return false
   }
 
   private fun readModelAllowlistFromDisk(
-    file: File = File(modelsDir, MODEL_ALLOWLIST_FILENAME)
+    file: File = File(modelsDir, MODEL_ALLOWLIST_FILENAME),
+    onFailure: (AllowlistError) -> Unit = {},
   ): ModelAllowlist? {
-    try {
-      Log.d(TAG, "Reading model allowlist from disk: ${file.absolutePath}")
-      if (file.exists()) {
-        val content = file.readText()
-        Log.d(TAG, "Model allowlist content from local file: $content")
-
-        val gson = Gson()
-        return gson.fromJson(content, ModelAllowlist::class.java)?.takeIf { it.hasModelList() }
-      }
-    } catch (e: Exception) {
-      Log.e(TAG, "failed to read model allowlist from disk", e)
-      return null
+    Log.d(TAG, "Reading model allowlist from disk: ${file.absolutePath}")
+    return readCachedAllowlist(file) { reason ->
+      if (reason != AllowlistError.UNAVAILABLE) Log.w(TAG, "Cannot read ${file.name}: $reason")
+      onFailure(reason)
     }
-
-    return null
   }
 
   private fun createEmptyUiState(): ModelManagerUiState {
@@ -3111,24 +3161,6 @@ internal suspend fun loadRemoteOrCachedAllowlist(
   if (response == null || !response.jsonObj.hasModelList()) return readCache()
   onRemote(response.textContent)
   return response.jsonObj
-}
-
-// Gson can assign null to non-null Kotlin fields and collection elements.
-private fun ModelAllowlist.hasModelList(): Boolean {
-  val entries: List<*>? = models
-  return entries != null && null !in entries
-}
-
-/** Only replace a known-good cache after the candidate has been prepared and written in full. */
-internal suspend fun replaceAllowlist(file: File, content: String) {
-  val pending = File.createTempFile("allowlist", ".tmp", file.parentFile)
-  try {
-    pending.writeText(content)
-    currentCoroutineContext().ensureActive()
-    Files.move(pending.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE)
-  } finally {
-    pending.delete()
-  }
 }
 
 private fun getAllowlistUrl(version: String): String {

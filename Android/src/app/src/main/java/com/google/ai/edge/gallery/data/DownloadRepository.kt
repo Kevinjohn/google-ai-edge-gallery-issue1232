@@ -517,7 +517,10 @@ class DefaultDownloadRepository(
       {
         val pendingDownloads =
           try {
-            future.get().mapNotNull { PendingDownload.fromTags(it.id, it.tags) }
+            future.get().mapNotNull { work ->
+              PendingDownload.fromTags(work.id, work.tags)
+                ?.copy(observedModel = observedDownloads[work.id]?.model)
+            }
           } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             Log.e(TAG, "Interrupted while querying pending downloads", e)

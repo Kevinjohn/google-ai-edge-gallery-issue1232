@@ -496,50 +496,6 @@ internal class ModelDownloadPlanner(
   }
 
   /**
-   * Matches [pendingDownloads] to the models in [ModelManagerUiState.tasks] and
-   * [supplementaryModels] whose current version matches the download's version tag, and returns
-   * both the downloads to observe and the stale downloads to cancel.
-   */
-  fun planPendingDownloads(
-    pendingDownloads: List<PendingDownload>,
-    supplementaryModels: List<Model> = emptyList(),
-  ): PendingDownloadsPlan {
-    val tasks = uiStateProvider().tasks
-    val pendingByModelName = pendingDownloads.groupBy { it.modelName }
-    val observedWorkerIds = mutableSetOf<UUID>()
-    val toObserve = mutableListOf<ObservedPendingDownload>()
-
-    for ((task, model) in tasksAndModels(tasks, supplementaryModels)) {
-      // Downloads of another version of the model are left to be cancelled below: they would
-      // store files where this version of the model isn't looked for.
-      val matchingForModel =
-        pendingByModelName[model.name].orEmpty().filter { it.version == model.downloadInfo.version }
-      for (pendingDownload in matchingForModel) {
-        // Prefer the task the download was started from: it decides the extra data files and
-        // where the download's notification leads.
-        val downloadTask =
-          when (pendingDownload.taskId) {
-            null -> task
-            // Started from the global model manager, outside any task.
-            "" -> null
-            else -> tasks.find { it.id == pendingDownload.taskId } ?: task
-          }
-        toObserve.add(
-          ObservedPendingDownload(
-            pendingDownload = pendingDownload,
-            task = downloadTask,
-            model = model,
-          )
-        )
-        observedWorkerIds.add(pendingDownload.workerId)
-      }
-    }
-
-    val staleToCancel = pendingDownloads.filter { it.workerId !in observedWorkerIds }
-    return PendingDownloadsPlan(toObserve = toObserve, staleToCancel = staleToCancel)
-  }
-
-  /**
    * Returns the partially downloaded models from [ModelManagerUiState.tasks] and
    * [supplementaryModels] that should be automatically resumed at startup.
    *
@@ -550,19 +506,20 @@ internal class ModelDownloadPlanner(
   fun autoResumablePartialModels(
     pendingDownloads: List<PendingDownload>,
     supplementaryModels: List<Model> = emptyList(),
+    catalogueAvailable: Boolean,
   ): List<AutoResumablePartialModel> {
+    if (!catalogueAvailable) return emptyList()
     val state = uiStateProvider()
     val pendingByModelName = pendingDownloads.groupBy { it.modelName }
     // Downloads the user didn't start aren't resumed without a connection, nor over mobile data,
     // which can cost money: they stay paused until the user resumes them, which asks first on
     // mobile data.
     val canAutoResume =
-      try {
-        networkStateProvider.isConnected() && !networkStateProvider.isOnMobileData()
-      } catch (e: SecurityException) {
-        Log.w(TAG, "Cannot check network costs, leaving partial downloads paused", e)
-        return emptyList()
-      }
+      canAutoResumeDownloads(networkStateProvider)
+        ?: run {
+          Log.w(TAG, "Cannot check network costs, leaving partial downloads paused")
+          return emptyList()
+        }
     val result = mutableListOf<AutoResumablePartialModel>()
 
     for ((task, model) in tasksAndModels(state.tasks, supplementaryModels)) {
@@ -595,13 +552,71 @@ internal class ModelDownloadPlanner(
     }
     return result
   }
+}
 
-  private fun tasksAndModels(
-    tasks: List<Task>,
-    supplementaryModels: List<Model>,
-  ): Sequence<Pair<Task?, Model>> =
-    (tasks.asSequence().flatMap { task ->
-        task.models.asSequence().map { model -> task to model }
-      } + supplementaryModels.asSequence().map { model -> null to model })
-      .distinctBy { (_, model) -> model.name }
+/** Returns null when network cost cannot be checked, preserving paused partial downloads. */
+internal fun canAutoResumeDownloads(networkStateProvider: NetworkStateProvider): Boolean? =
+  try {
+    networkStateProvider.isConnected() && !networkStateProvider.isOnMobileData()
+  } catch (_: SecurityException) {
+    null
+  }
+
+/** Observe recognized imports on a cache miss. Only a complete list can establish obsolescence. */
+internal fun planPendingDownloads(
+  pendingDownloads: List<PendingDownload>,
+  tasks: List<Task>,
+  supplementaryModels: List<Model> = emptyList(),
+  catalogueAvailable: Boolean,
+): PendingDownloadsPlan {
+  val pendingByModelName = pendingDownloads.groupBy { it.modelName }
+  val observedWorkerIds = mutableSetOf<UUID>()
+  val toObserve = mutableListOf<ObservedPendingDownload>()
+
+  for ((task, model) in tasksAndModels(tasks, supplementaryModels)) {
+    if (!catalogueAvailable && !model.downloadInfo.imported) continue
+    val matchingForModel =
+      pendingByModelName[model.name].orEmpty().filter {
+        it.version == model.downloadInfo.version &&
+          it.observedModel?.hasSameDownloadRevision(model) != false
+      }
+    for (pendingDownload in matchingForModel) {
+      // Prefer the task that started the work. An empty ID means the global model manager.
+      val downloadTask =
+        when (pendingDownload.taskId) {
+          null -> task
+          "" -> null
+          else -> tasks.find { it.id == pendingDownload.taskId } ?: task
+        }
+      toObserve.add(ObservedPendingDownload(pendingDownload, downloadTask, model))
+      observedWorkerIds.add(pendingDownload.workerId)
+    }
+  }
+
+  val staleToCancel =
+    if (catalogueAvailable) pendingDownloads.filter { it.workerId !in observedWorkerIds }
+    else emptyList()
+  return PendingDownloadsPlan(toObserve = toObserve, staleToCancel = staleToCancel)
+}
+
+private fun tasksAndModels(
+  tasks: List<Task>,
+  supplementaryModels: List<Model>,
+): Sequence<Pair<Task?, Model>> =
+  (tasks.asSequence().flatMap { task -> task.models.asSequence().map { task to it } } +
+      supplementaryModels.asSequence().map { null to it })
+    .distinctBy { (_, model) -> model.name }
+
+/** An observer may outlive its catalogue entry. Custom tasks also supply their own models. */
+internal fun isCurrentModelRevision(
+  model: Model,
+  publishedModels: List<Model>,
+  tasks: List<Task> = emptyList(),
+): Boolean {
+  if (model.downloadInfo.imported) return true
+  val current =
+    publishedModels.firstOrNull { it.name == model.name }
+      ?: tasks.firstNotNullOfOrNull { task -> task.models.find { it.name == model.name } }
+      ?: return false
+  return current.hasSameDownloadRevision(model)
 }

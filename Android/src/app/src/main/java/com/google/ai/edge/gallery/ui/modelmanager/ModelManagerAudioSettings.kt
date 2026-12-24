@@ -238,20 +238,25 @@ internal fun ModelManagerViewModel.publishSupplementaryDownloadStatus(
   model: Model,
   status: ModelDownloadStatus,
 ) {
-  if (model.modelType != ModelType.ASR && model.modelType != ModelType.TTS) {
-    return
-  }
-  val supportsCancel = downloaderMap[model.backendSpec.runtimeType]?.supportsCancel == true
-  when (val event = status.toSupplementaryDownloadEvent(model, supportsCancel)) {
-    is SupplementaryDownloadEvent.Progress ->
-      supplementarySpeechModelRepository.onModelDownloadProgress(model.name, event.state)
-    is SupplementaryDownloadEvent.Queued ->
-      supplementarySpeechModelRepository.onModelDownloadQueued(model.name, event.state)
-    SupplementaryDownloadEvent.Completed ->
-      supplementarySpeechModelRepository.onModelDownloadCompleted(model.name)
-    SupplementaryDownloadEvent.Ended ->
-      supplementarySpeechModelRepository.invalidateModel(model.name)
-    null -> {}
+  synchronized(modelPublicationLock) {
+    if (
+      (model.modelType != ModelType.ASR && model.modelType != ModelType.TTS) ||
+        !isCurrentDownloadModel(model)
+    ) {
+      return
+    }
+    val supportsCancel = downloaderMap[model.backendSpec.runtimeType]?.supportsCancel == true
+    when (val event = status.toSupplementaryDownloadEvent(model, supportsCancel)) {
+      is SupplementaryDownloadEvent.Progress ->
+        supplementarySpeechModelRepository.onModelDownloadProgress(model.name, event.state)
+      is SupplementaryDownloadEvent.Queued ->
+        supplementarySpeechModelRepository.onModelDownloadQueued(model.name, event.state)
+      SupplementaryDownloadEvent.Completed ->
+        supplementarySpeechModelRepository.onModelDownloadCompleted(model.name)
+      SupplementaryDownloadEvent.Ended ->
+        supplementarySpeechModelRepository.invalidateModel(model.name)
+      null -> {}
+    }
   }
 }
 
@@ -573,11 +578,14 @@ internal fun ModelManagerViewModel.refreshSupplementaryLanguagePack(
 fun ModelManagerViewModel.downloadLanguagePack(model: Model, languageCode: String) {
   val downloader = downloaderMap[model.backendSpec.runtimeType] as? LanguagePackDownloader ?: return
   downloader.downloadLanguagePack(model, languageCode) { status ->
-    setLanguagePackStatus(model, languageCode, status)
-    supplementarySpeechModelRepository.onLanguageDownloadProgress(
-      model.name,
-      status.toLanguageState(languageCode),
-    )
+    synchronized(modelPublicationLock) {
+      if (!isCurrentDownloadModel(model)) return@synchronized
+      setLanguagePackStatus(model, languageCode, status)
+      supplementarySpeechModelRepository.onLanguageDownloadProgress(
+        model.name,
+        status.toLanguageState(languageCode),
+      )
+    }
   }
 }
 
@@ -594,12 +602,15 @@ internal fun ModelManagerViewModel.setLanguagePackStatuses(
   model: Model,
   statuses: Map<String, ModelDownloadStatus>,
 ) {
-  mutableUiState.update { currentState ->
-    val modelStatuses = currentState.languagePackStatus[model.name].orEmpty()
-    currentState.copy(
-      languagePackStatus =
-        currentState.languagePackStatus + (model.name to (modelStatuses + statuses))
-    )
+  synchronized(modelPublicationLock) {
+    if (!isCurrentDownloadModel(model)) return
+    mutableUiState.update { currentState ->
+      val modelStatuses = currentState.languagePackStatus[model.name].orEmpty()
+      currentState.copy(
+        languagePackStatus =
+          currentState.languagePackStatus + (model.name to (modelStatuses + statuses))
+      )
+    }
   }
   refreshTtsSettingsUiState()
 }
